@@ -117,6 +117,14 @@ paths as a non-root UID and starts Codex app-server offline with strict config
 and closed stdin; checking only `codex --version` through `PATH` does not cover
 that wrapper contract.
 
+Each post-build verification container launched by `container/build.sh`
+uses the shared offline probe launcher: no network, 2 GiB memory, 2 GiB
+combined memory/swap (zero swap), and 512 PIDs. The example interactive
+command printed at the end also declares the resource limits.
+`bash container/test-build-probe-limits.sh` executes the actual build
+driver against a fake runtime and checks all four probe argument vectors
+without building an image or starting Docker.
+
 ## Browse session approval
 
 The Browse approval module accepts `request_browse_session` actions from the
