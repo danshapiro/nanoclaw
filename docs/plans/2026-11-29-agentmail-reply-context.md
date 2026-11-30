@@ -26,7 +26,7 @@ Inbound AgentMail replies from non-greenlisted senders are delivered (routed to 
 
 **Goal:** A reply sent by anyone Yente emailed can reach the Yente agent session through AgentMail, while cold email from strangers stays blocked and all existing routing guarantees hold.
 
-**Architecture:** Extend the AgentMail route-state ledger with a nullable `route_reason` column and a provider-thread index, add a state lookup that detects prior Yente outbound mail in a provider thread (matching only provider-attested label provenance, never forgeable header-based suppression reasons), and use that lookup at the sender-greenlist gate in `routeMessage` to bypass the block for reply-context messages, guarded by a `AGENTMAIL_REPLY_CONTEXT_EXCEPTION_DISABLED` kill switch. Additionally, `deliver()` now records its own outbound send synchronously as a suppressed row (using the thread id from the reply response or the stored reply context), closing the window where a fast reply could arrive before catch-up has observed the outbound message. Thread-membership boundary, stated honestly: the provider derives its thread id from standard email headers (`Message-ID`/`In-Reply-To`/`References`), so anyone holding a copy of Yente's outbound mail (its recipient, or anyone the recipient forwards it to) can send mail that joins the thread — that is exactly the recipient-side delivery the user accepted. What non-recipients cannot do is produce a valid reference: observed provider message ids are high-entropy (Amazon SES 128-bit ids and UUIDs), so a cold forged-reference join is not an opportunistic attack. The provider is not documented to thread by subject alone; the post-run smoke list includes a negative forged-reference probe to keep this claim checked against the real provider.
+**Architecture:** Extend the AgentMail route-state ledger with a nullable `route_reason` column and a provider-thread index, add a state lookup that detects prior Yente outbound mail in a provider thread (matching only provider-attested label provenance, never forgeable header-based suppression reasons), and use that lookup at the sender-greenlist gate in `routeMessage` to bypass the block for reply-context messages, guarded by a `AGENTMAIL_REPLY_CONTEXT_EXCEPTION_DISABLED` kill switch. Because the runtime only learns about skill-helper outbound sends (the `using-yente-agentmail` helper sends through the provider API directly, not through `deliver()`) when catch-up observes them, a local-row lookup alone would miss a fast reply; the gate therefore falls back to fetching the provider's own thread object (`client.inboxes.threads.get`) and accepting the reply when the provider-attested thread contains a message from our own inbox address carrying the `sent` or `nanoclaw:outbound` label (both provider/API-applied, not spoofable by external senders). On any provider-fetch error the gate fails safe and blocks as configured. `deliver()` additionally records its own outbound send synchronously as a suppressed row (using the thread id from the reply response or the stored reply context), so runtime replies normally resolve from local state without the extra provider call. Thread-membership boundary, stated honestly: the provider derives its thread id from standard email headers (`Message-ID`/`In-Reply-To`/`References`), so anyone holding a copy of Yente's outbound mail (its recipient, or anyone the recipient forwards it to) can send mail that joins the thread — that is exactly the recipient-side delivery the user accepted. What non-recipients cannot do is produce a valid reference: observed provider message ids are high-entropy (Amazon SES 128-bit ids and UUIDs), so a cold forged-reference join is not an opportunistic attack. The provider is not documented to thread by subject alone; the post-run smoke list includes a negative forged-reference probe to keep this claim checked against the real provider.
 
 **Tech Stack:** TypeScript (Node 22), vitest 4 with real in-memory better-sqlite3 (`initTestDb` + `runMigrations`), pnpm 10, ESLint 9 + prettier (husky pre-commit runs `format:fix`).
 
@@ -55,7 +55,7 @@ Inbound AgentMail replies from non-greenlisted senders are delivered (routed to 
 
 **Interfaces:**
 - Consumes: `Migration` type from `./index.js` (`{ version: number; name: string; up: (db) => void }`); `AgentMailMessageRouteInput` from `agentmail-state.ts:13-23`.
-- Produces: `migration019` (name `'019-agentmail-route-reason'`, version `19`) adding nullable `route_reason TEXT` to `agentmail_message_routes` and index `idx_agentmail_message_routes_provider_thread (inbox_id, agentmail_thread_id)`; `recordAgentMailMessageRoute(input: AgentMailMessageRouteInput & { routeReason?: string | null })` that writes `route_reason = COALESCE(@routeReason, route_reason)`.
+- Produces: `migration019` (name `'019-agentmail-route-reason'`, version `19`) adding nullable `route_reason TEXT` to `agentmail_message_routes` and index `idx_agentmail_message_routes_provider_thread (inbox_id, agentmail_thread_id)`; `recordAgentMailMessageRoute(input: AgentMailMessageRouteInput & { routeReason?: string | null })` that assigns `route_reason = @routeReason` (plain assignment — a retry that routes under different circumstances overwrites the previous value, so the column always reflects the attempt that actually routed).
 
 - [ ] **Step 1: Write the failing behavioral tests**
 
@@ -109,7 +109,7 @@ describe('migration 019: agentmail route reason and provider-thread index', () =
 Append to the `describe('AgentMail state helpers', ...)` block in `src/channels/agentmail-state.test.ts` (after the existing tests, before the closing `});`), extending the `../db/connection.js` import to include `getDb`:
 
 ```ts
-  it('records the reply-context route reason and preserves it when a later call omits it', () => {
+  it('records the reply-context route reason and clears it when a later call omits it', () => {
     claimAgentMailMessage('yente@agentmail.to', 'm-reason', '2026-06-12T00:00:00.000Z', '2026-06-12T00:05:00.000Z');
     recordAgentMailMessageRoute({
       inboxId: 'yente@agentmail.to',
@@ -129,6 +129,9 @@ Append to the `describe('AgentMail state helpers', ...)` block in `src/channels/
         .get('yente@agentmail.to', 'm-reason') as { route_reason: string | null };
     expect(read().route_reason).toBe('reply_context_exception');
 
+    // A later routing attempt (e.g. a retry after a failed first pass) that does
+    // not pass a routeReason must overwrite the stale value, so the column
+    // always states why the successful attempt was allowed.
     recordAgentMailMessageRoute({
       inboxId: 'yente@agentmail.to',
       messageId: 'm-reason',
@@ -140,7 +143,7 @@ Append to the `describe('AgentMail state helpers', ...)` block in `src/channels/
       subject: 'Re: Reservation',
       receivedAt: '2026-06-12T00:00:00.000Z',
     });
-    expect(read().route_reason).toBe('reply_context_exception');
+    expect(read().route_reason).toBeNull();
   });
 ```
 
@@ -193,7 +196,7 @@ export function recordAgentMailMessageRoute(
                sender_email = @senderEmail,
                subject = @subject,
                received_at = @receivedAt,
-               route_reason = COALESCE(@routeReason, route_reason)
+               route_reason = @routeReason
          WHERE inbox_id = @inboxId AND message_id = @messageId`,
     )
     .run({ ...input, routeReason: input.routeReason ?? null });
@@ -453,16 +456,17 @@ git commit -m "Parse the agentmail reply-context exception kill switch"
 ### Task 4: The reply-context exception at the sender-greenlist gate in `routeMessage`
 
 **Files:**
-- Modify: `src/channels/agentmail.ts:148-231` (gate restructure), `src/channels/agentmail.ts:70-71` (adapter config), `src/channels/agentmail.ts:255-265` (pass `routeReason` to `recordAgentMailMessageRoute`)
-- Test: `src/channels/agentmail.test.ts` (new `describe` block; extend imports with `markAgentMailMessageSuppressed` from `./agentmail-state.js`)
+- Modify: `src/channels/agentmail-api.ts:44-54` (add `getThread` to the `AgentMailApi` interface) and the SDK implementation object in the same file (add a `getThread` method wrapping `client.inboxes.threads.get`)
+- Modify: `src/channels/agentmail.ts:148-231` (gate restructure), `src/channels/agentmail.ts:70-71` (adapter config), `src/channels/agentmail.ts:255-302` (pass `routeReason` to `recordAgentMailMessageRoute`; emit the post-routing exception log)
+- Test: `src/channels/agentmail.test.ts` (new `describe` block; extend imports with `markAgentMailMessageSuppressed` from `./agentmail-state.js`; add a `getThread` stub to `fakeApi`)
 
 **Interfaces:**
-- Consumes: `hasAgentMailOutboundInThread` (Task 2), `agentMailReplyContextExceptionDisabledFromEnv` (Task 3), `recordAgentMailMessageRoute`'s new `routeReason` (Task 1).
-- Produces: adapter behavior — a message the greenlist or auth-policy gate would block is routed instead, with `route_reason = 'reply_context_exception'`, when `hasAgentMailOutboundInThread(message.inboxId, message.threadId)` is true and the kill switch is unset. Two new INFO log lines: `'AgentMail reply-context exception routed non-greenlisted sender'` and `'AgentMail reply-context exception routed sender failing authentication policy'`.
+- Consumes: `hasAgentMailOutboundInThread` (Task 2), `agentMailReplyContextExceptionDisabledFromEnv` (Task 3), `recordAgentMailMessageRoute`'s new `routeReason` (Task 1), `senderEmailForAgentMailMessage` from `agentmail-config.ts`.
+- Produces: `AgentMailApi.getThread(inboxId: string, threadId: string): Promise<{ messages: AgentMailMessageLike[] }>` (SDK call `client.inboxes.threads.get(inboxId, threadId)`, messages mapped through the module's existing message normalization — check how `listMessages`/`getMessage` normalize and copy that pattern; on provider error the call throws). Adapter behavior — a message the greenlist or auth-policy gate would block is routed instead, with `route_reason = 'reply_context_exception'`, when the reply-context check passes: first the local check (`hasAgentMailOutboundInThread(message.inboxId, message.threadId)`), and if no local row exists, a provider fallback that fetches the thread and accepts it when the thread contains a message from our own inbox address carrying the `sent` or `nanoclaw:outbound` label (both provider/API-applied; an unlabelled self-addressed message — e.g. a spoofed From — never qualifies). On provider-fetch error the fallback logs a warning and blocks as configured (fail safe). One new INFO log line, emitted after successful routing (not at the decision point): `'AgentMail routed message via reply-context exception'`.
 
 - [ ] **Step 1: Write the failing behavioral tests**
 
-Extend the import in `src/channels/agentmail.test.ts` with `markAgentMailMessageSuppressed` from `./agentmail-state.js`. Add a new `describe('reply-context exception', ...)` block inside the existing top-level suite, after the greenlist tests:
+Extend the import in `src/channels/agentmail.test.ts` with `markAgentMailMessageSuppressed` from `./agentmail-state.js`, and add `getThread: vi.fn(),` to the `fakeApi` factory object (beside `downloadAttachment` — the new `AgentMailApi.getThread` method; its bare default returns `undefined`, which the adapter's fallback catches and treats as a failed fetch). Add a new `describe('reply-context exception', ...)` block inside the existing top-level suite, after the greenlist tests:
 
 ```ts
   describe('reply-context exception', () => {
@@ -523,7 +527,7 @@ Extend the import in `src/channels/agentmail.test.ts` with `markAgentMailMessage
         remove: ['unread'],
       });
       expect(
-        infoSpy.mock.calls.filter(([message]) => message === 'AgentMail reply-context exception routed non-greenlisted sender'),
+        infoSpy.mock.calls.filter(([message]) => message === 'AgentMail routed message via reply-context exception'),
       ).toHaveLength(1);
     });
 
@@ -679,8 +683,7 @@ Extend the import in `src/channels/agentmail.test.ts` with `markAgentMailMessage
       expect(row?.status).toBe('blocked');
     });
 
-    it('routes a reply that catch-up processes after the outbound in the same page', async () => {
-      const socket = new FakeSocket();
+    it('routes a reply that catch-up processes after the outbound in the same page', async () => {      const socket = new FakeSocket();
       fake = fakeApi(socket);
       const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
       const adapter = createAgentMailAdapter({
@@ -752,6 +755,141 @@ Extend the import in `src/channels/agentmail.test.ts` with `markAgentMailMessage
         .get('yente@agentmail.to', 'm-vendor-reply') as { status: string; route_reason: string | null };
       expect(replyRow).toEqual({ status: 'routed', route_reason: 'reply_context_exception' });
     });
+
+    it('falls back to the provider thread when no local outbound row exists yet', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+      const infoSpy = vi.spyOn(log, 'info');
+
+      await adapter.setup(setupCollector(inbound));
+      vi.mocked(fake.getThread).mockImplementation(async () => ({
+        messages: [
+          {
+            inboxId: 'yente@agentmail.to',
+            messageId: 'm-helper-outbound',
+            threadId: 'thread-race',
+            from_: 'yente@agentmail.to',
+            subject: 'Reservation inquiry',
+            text: 'Do you have a table?',
+            labels: ['sent', 'nanoclaw:outbound'],
+          },
+        ] as never,
+      }));
+      socket.emit('message', vendorReply('thread-race', 'm-race-reply'));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(fake.getThread).toHaveBeenCalledWith('yente@agentmail.to', 'thread-race');
+      expect(inbound).toHaveLength(1);
+      const row = getDb()
+        .prepare(`SELECT status, route_reason FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-race-reply') as { status: string; route_reason: string | null };
+      expect(row).toEqual({ status: 'routed', route_reason: 'reply_context_exception' });
+      expect(
+        infoSpy.mock.calls.filter(([message]) => message === 'AgentMail routed message via reply-context exception'),
+      ).toHaveLength(1);
+    });
+
+    it('blocks the provider fallback when the thread has no labeled outbound message', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+
+      await adapter.setup(setupCollector(inbound));
+      vi.mocked(fake.getThread).mockImplementation(async () => ({
+        messages: [
+          {
+            inboxId: 'yente@agentmail.to',
+            messageId: 'm-stranger',
+            threadId: 'thread-stranger',
+            from_: 'stranger@example.com',
+            subject: 'Cold pitch',
+            text: 'Buy now',
+            labels: ['received'],
+          },
+        ] as never,
+      }));
+      socket.emit('message', vendorReply('thread-stranger', 'm-stranger-reply'));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(inbound).toHaveLength(0);
+      const row = getDb()
+        .prepare(`SELECT status, last_error FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-stranger-reply') as { status: string; last_error: string } | undefined;
+      expect(row?.status).toBe('blocked');
+    });
+
+    it('blocks, with a warning, when the provider fallback fetch fails', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+      const warnSpy = vi.spyOn(log, 'warn');
+
+      await adapter.setup(setupCollector(inbound));
+      vi.mocked(fake.getThread).mockImplementation(async () => {
+        throw new Error('provider unavailable');
+      });
+      socket.emit('message', vendorReply('thread-down', 'm-down-reply'));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(inbound).toHaveLength(0);
+      const row = getDb()
+        .prepare(`SELECT status FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-down-reply') as { status: string } | undefined;
+      expect(row?.status).toBe('blocked');
+      expect(
+        warnSpy.mock.calls.filter(([message]) => message === 'AgentMail reply-context provider fallback failed'),
+      ).toHaveLength(1);
+    });
+
+    it('never treats an unlabelled self-addressed thread message as outbound provenance', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+
+      await adapter.setup(setupCollector(inbound));
+      vi.mocked(fake.getThread).mockImplementation(async () => ({
+        messages: [
+          {
+            inboxId: 'yente@agentmail.to',
+            messageId: 'm-forged-self',
+            threadId: 'thread-forged-fallback',
+            from_: 'yente@agentmail.to',
+            subject: 'Re: Reservation inquiry',
+            text: 'Let me in.',
+            labels: ['received'],
+          },
+        ] as never,
+      }));
+      socket.emit('message', vendorReply('thread-forged-fallback', 'm-forged-fallback-reply'));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(inbound).toHaveLength(0);
+      const row = getDb()
+        .prepare(`SELECT status FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-forged-fallback-reply') as { status: string } | undefined;
+      expect(row?.status).toBe('blocked');
+    });
   });
 ```
 
@@ -759,14 +897,44 @@ Extend the import in `src/channels/agentmail.test.ts` with `markAgentMailMessage
 
 Run: `pnpm exec vitest run src/channels/agentmail.test.ts`
 
-Expected: FAIL — the new tests 1 (`routes a non-greenlisted reply...`), 4 (`routes a greenlisted sender failing its auth policy...`), and 7 (`routes a reply that catch-up processes...`) fail because the reply is blocked today (`status='blocked'`, no inbound). Tests 2 (kill switch), 3 (cold thread), 5 (auto-submitted suppression), and 6 (forged marker) PASS before implementation — they are guard-rails proving existing behavior that must stay green; they would only fail if the implementation loosened the gate too far.
+Expected: FAIL — the intended-red tests fail because the reply is blocked today: test 1 (`routes a non-greenlisted reply...`), test 4 (`routes a greenlisted sender failing its auth policy...`), test 7 (`routes a reply that catch-up processes...`), `falls back to the provider thread when no local outbound row exists yet` (blocked, and `getThread` is never called), and `blocks, with a warning, when the provider fallback fetch fails` (fails at the missing `'AgentMail reply-context provider fallback failed'` warning). The remaining tests PASS before implementation and are guard-rails proving existing behavior that must stay green — never "fix" one to make it fail: test 2 (kill switch), test 3 (cold thread), test 5 (auto-submitted suppression), test 6 (forged header-only marker), `blocks the provider fallback when the thread has no labeled outbound message`, and `never treats an unlabelled self-addressed thread message as outbound provenance`.
 
 - [ ] **Step 3: Add the minimal production implementation**
+
+In `src/channels/agentmail-api.ts`, extend the `AgentMailApi` interface (after `getMessage` around line 42) with:
+
+```ts
+  getThread(inboxId: string, threadId: string): Promise<{ messages: AgentMailMessageLike[] }>;
+```
+
+and add the SDK implementation to the object returned by `createAgentMailApi` (copy the normalization pattern the file already uses for `listMessages`/`getMessage` when mapping provider messages; the raw SDK `Thread` carries `messages` alongside `senders`/`labels`):
+
+```ts
+    async getThread(inboxId, threadId) {
+      const response = await client.inboxes.threads.get(inboxId, threadId);
+      return { messages: (response.messages ?? []).map((message) => normalizeMessage(message)) };
+    },
+```
+
+(If `normalizeMessage`'s exact name or export shape differs, use whatever `listMessages` already uses for the same purpose — the requirement is that the returned messages are `AgentMailMessageLike`-normalized, snake/camel tolerant.)
 
 In `src/channels/agentmail.ts`, first extend the imports from `./agentmail-config.js` with `agentMailReplyContextExceptionDisabledFromEnv` and from `./agentmail-state.js` with `hasAgentMailOutboundInThread`. Then in `createAgentMailAdapter`, after line 71 (`const trustedAuthServers = ...`), add:
 
 ```ts
   const replyContextExceptionDisabled = agentMailReplyContextExceptionDisabledFromEnv(env);
+```
+
+Add a module-level helper below `createAgentMailAdapter` (or above `routeMessage` inside it, matching how the file organizes its helpers — `shouldSuppressAgentMailMessage` at line 410 is a plain function inside the adapter closure):
+
+```ts
+  function threadHasProviderOutbound(thread: { messages: AgentMailMessageLike[] }, inboxId: string): boolean {
+    const wanted = inboxId.toLowerCase();
+    return thread.messages.some((message) => {
+      const from = senderEmailForAgentMailMessage(message);
+      const labels = new Set((message.labels ?? []).map((label) => label.toLowerCase()));
+      return from === wanted && (labels.has('sent') || labels.has('nanoclaw:outbound'));
+    });
+  }
 ```
 
 Replace the gate at lines 148-231 (everything from `const senderEmail = senderEmailForAgentMailMessage(message);` through the end of the auth-policy block) with:
@@ -776,21 +944,28 @@ Replace the gate at lines 148-231 (everything from `const senderEmail = senderEm
     const senderAuthPolicy = senderAuthPolicies.get(senderEmail);
     let routeReason: string | null = null;
 
-    const viaReplyContextException = (): boolean => {
+    const viaReplyContextException = async (): Promise<boolean> => {
       if (replyContextExceptionDisabled || !message.threadId) return false;
-      return hasAgentMailOutboundInThread(message.inboxId, message.threadId);
-    };
-
-    if (!senderAuthPolicy) {
-      if (viaReplyContextException()) {
-        routeReason = 'reply_context_exception';
-        log.info('AgentMail reply-context exception routed non-greenlisted sender', {
+      if (hasAgentMailOutboundInThread(message.inboxId, message.threadId)) return true;
+      try {
+        const thread = await api.getThread(message.inboxId, message.threadId);
+        return threadHasProviderOutbound(thread, message.inboxId);
+      } catch (err) {
+        log.warn('AgentMail reply-context provider fallback failed', {
           inboxId: message.inboxId,
           messageId: message.messageId,
           threadId: message.threadId,
           senderEmail,
           source,
+          err,
         });
+        return false;
+      }
+    };
+
+    if (!senderAuthPolicy) {
+      if (await viaReplyContextException()) {
+        routeReason = 'reply_context_exception';
       } else {
         const blockedAt = now();
         const nanoThreadId = nanoThreadIdForAgentMailMessage(route, message);
@@ -836,17 +1011,8 @@ Replace the gate at lines 148-231 (everything from `const senderEmail = senderEm
         trustedAuthServers,
       );
       if (!authEvaluation.allowed) {
-        if (viaReplyContextException()) {
+        if (await viaReplyContextException()) {
           routeReason = 'reply_context_exception';
-          log.info('AgentMail reply-context exception routed sender failing authentication policy', {
-            inboxId: message.inboxId,
-            messageId: message.messageId,
-            threadId: message.threadId,
-            senderEmail,
-            source,
-            authservId: authEvaluation.authservId,
-            detail: authEvaluation.detail,
-          });
         } else {
           const blockedAt = now();
           const nanoThreadId = nanoThreadIdForAgentMailMessage(route, message);
@@ -889,7 +1055,7 @@ Replace the gate at lines 148-231 (everything from `const senderEmail = senderEm
     }
 ```
 
-The block bodies are byte-identical to the current code; only the surrounding control flow changes. Then in the routing section (around line 255), pass the reason into the existing call:
+The block bodies are byte-identical to the current code; only the surrounding control flow changes, and no log fires at the decision point. Then in the routing section (around line 255), pass the reason into the existing call:
 
 ```ts
       recordAgentMailMessageRoute({
@@ -906,6 +1072,21 @@ The block bodies are byte-identical to the current code; only the surrounding co
       });
 ```
 
+And immediately after the existing `markAgentMailMessageRouted(message.inboxId, message.messageId, now());` call (inside the same try, after routing succeeded — never at the decision point), add:
+
+```ts
+      if (routeReason) {
+        log.info('AgentMail routed message via reply-context exception', {
+          inboxId: message.inboxId,
+          messageId: message.messageId,
+          threadId: message.threadId,
+          senderEmail,
+          source,
+          routeReason,
+        });
+      }
+```
+
 - [ ] **Step 4: Run the focused test**
 
 Run: `pnpm exec vitest run src/channels/agentmail.test.ts`
@@ -918,9 +1099,9 @@ No refactor: the two block branches stay verbatim; the new helper is five lines.
 
 - [ ] **Step 6: Run impacted-test verification**
 
-The gate change affects every `routeMessage` path: all agentmail adapter tests, the state tests (shared table), and the config tests (new parser consumed here). Run them together.
+The gate change affects every `routeMessage` path and adds an `AgentMailApi` method: all agentmail adapter tests, the API tests (interface consumers), the state tests (shared table), and the config tests (new parser consumed here). Run them together.
 
-Run: `pnpm exec vitest run src/channels/agentmail.test.ts src/channels/agentmail-state.test.ts src/channels/agentmail-config.test.ts`
+Run: `pnpm exec vitest run src/channels/agentmail.test.ts src/channels/agentmail-api.test.ts src/channels/agentmail-state.test.ts src/channels/agentmail-config.test.ts`
 
 Expected: PASS
 
@@ -959,6 +1140,9 @@ Append inside `describe('reply-context exception', ...)` in `src/channels/agentm
         now: () => '2026-06-12T00:00:00.000Z',
       })!;
       await adapter.setup(setupCollector(inbound));
+      // Keep the provider fallback out of these deliver-time tests: an empty
+      // thread means only the local deliver-time row can qualify the reply.
+      vi.mocked(fake.getThread).mockImplementation(async () => ({ messages: [] }));
       socket.emit('message', {
         type: 'event',
         eventType: 'message.received',
@@ -1239,7 +1423,7 @@ Expected: the command exits 0 and reports `0 errors`; the warning count must not
 
 Run: `pnpm exec vitest run`
 
-Expected: PASS except the baseline ledger's pre-existing failures (the deterministic `src/delivery.test.ts > deliverSessionMessages — concurrent invocations > stops the cancelled pending and pushed requests after the real runner acknowledgement` and, under load, the known flaky set in `delivery.test.ts`, `setup/register.test.ts`, `src/router.test.ts`). No test in any `agentmail*` or migration file may fail. If a flake appears, re-run its file in isolation (`pnpm exec vitest run <file>`) to attribute it; only failures that reproduce in isolation and are not in the baseline ledger block this gate.
+Expected: PASS except the baseline ledger's exact enumerated pre-existing failures — the deterministic `src/delivery.test.ts > deliverSessionMessages — concurrent invocations > stops the cancelled pending and pushed requests after the real runner acknowledgement`, and under load the known flaky cases in `src/delivery.test.ts` ("yields to the event loop..."), `setup/register.test.ts` (Discord thread session test), and `src/router.test.ts`. Attribution rule, strictly: the baseline run already characterized which files flake under load, so a failure that is NOT one of those exact enumerated cases is a gate failure introduced or exposed by this change — it blocks the gate whether or not it reproduces when its file runs alone. A new load- or order-dependent failure in a previously-stable file means this change added test fragility and must be fixed, not waved through. No test in any `agentmail*` or migration file may fail under any conditions.
 
 - [ ] **Step 4: Record the gate result**
 
@@ -1254,4 +1438,4 @@ Append the gate outcome (commands, exit statuses, pass/fail counts, attribution 
 - Also check in the post-deploy smoke: which reply-context log line fires for a greenlisted sender. The provider's docs say received-message `headers` never include `Authentication-Results` (the runtime's policy evaluation reads that header; pre-existing behavior this plan does not change). If live payloads follow the docs, greenlisted senders fail the auth policy today and route via the exception's auth-fail branch — the smoke should observe which branch actually fires live.
 - The two vendor replies blocked in production before this change (Toyoeatery `Re: A question about the tasting menu...`, Manila yacht charter `Re: Private Manila Bay fishing trip...`) are terminal `blocked` rows and will NOT be retroactively routed after deploy; the operator can re-trigger those conversations by asking the senders to reply again, or by manually clearing those rows during the deploy window if the content still matters.
 - shapiroserver2 repo doc updates at deploy time: `docs/nanoclaw/Deployment.md` AgentMail channel contract (reply-context exception behavior, `AGENTMAIL_REPLY_CONTEXT_EXCEPTION_DISABLED` env key, `route_reason` column), `services-and-security.md` greenlist paragraph, `AGENTS.md` AgentMail contract line, and `changes.md`.
-- Residual accepted by the User Request: a reply that races the catch-up observation of a skill-helper outbound send (new emails sent by agents through the `using-yente-agentmail` helper, which the runtime only observes via catch-up) can still be blocked once if it arrives inside the ≤5-minute catch-up window; runtime replies (`deliver()`) are covered synchronously. Cross-page straddle additionally needs ≥25 newer messages in one catch-up window — production volume is 2–8 messages/day (verified against the live ledger; the only high-density minute, 66 rows on 2026-07-10, was the historical catch-up busy-loop bug), so that path is effectively unreachable.
+- Residual window, as narrowed by the provider-thread fallback: a reply can still be blocked once only when the sender gate finds no local outbound row AND the provider thread fetch fails at that moment (provider or gateway outage) — the gate fails safe toward blocking. The former helper-send race (reply arriving inside the ≤5-minute catch-up window after a skill-helper send) and the cross-page catch-up straddle (needs ≥25 newer messages in one window; production volume is 2–8 messages/day — verified against the live ledger, and the only high-density minute, 66 rows on 2026-07-10, was the historical catch-up busy-loop bug) are both covered: the gate consults the provider's own thread object whenever local state has not observed the outbound yet. Runtime replies (`deliver()`) additionally get a synchronous local row, so they normally skip the fallback call.
