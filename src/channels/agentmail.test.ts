@@ -891,6 +891,193 @@ describe('AgentMail adapter', () => {
         .get('yente@agentmail.to', 'm-forged-fallback-reply') as { status: string } | undefined;
       expect(row?.status).toBe('blocked');
     });
+
+    async function seedRoutedThreadAndAdapter() {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+      await adapter.setup(setupCollector(inbound));
+      // Keep the provider fallback out of these deliver-time tests: an empty
+      // thread means only the local deliver-time row can qualify the reply.
+      vi.mocked(fake.getThread).mockImplementation(async () => ({ messages: [] }));
+      socket.emit('message', {
+        type: 'event',
+        eventType: 'message.received',
+        eventId: 'evt-deliver-seed',
+        message: {
+          inboxId: 'yente@agentmail.to',
+          messageId: 'm-inbound-seed',
+          threadId: 'thread-1',
+          from_: 'Dan Shapiro <dan@danshapiro.com>',
+          subject: 'Hello',
+          text: 'hi',
+          headers: {
+            'Authentication-Results':
+              'amazonses.com; spf=none smtp.mailfrom=danshapiro.com; dkim=pass header.i=@danshapiro.com; dmarc=none header.from=danshapiro.com',
+          },
+        },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(inbound).toHaveLength(1);
+      return { adapter, socket, inbound };
+    }
+
+    it('records the outbound send as a suppressed route row at deliver time', async () => {
+      const { adapter } = await seedRoutedThreadAndAdapter();
+
+      await adapter.deliver('yente@agentmail.to', 'agentmail:yente:thread-1', {
+        kind: 'chat',
+        content: { text: 'hello back' },
+      } as never);
+
+      const row = getDb()
+        .prepare(
+          `SELECT status, agentmail_thread_id, sender_email, last_error FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`,
+        )
+        .get('yente@agentmail.to', 'reply-1') as
+        | { status: string; agentmail_thread_id: string | null; sender_email: string | null; last_error: string }
+        | undefined;
+      expect(row).toEqual({
+        status: 'suppressed',
+        agentmail_thread_id: 'thread-1',
+        sender_email: 'yente@agentmail.to',
+        last_error: 'label:nanoclaw:outbound',
+      });
+    });
+
+    it('routes a fast non-greenlisted reply that arrives before any catch-up pass', async () => {
+      const { adapter, socket, inbound } = await seedRoutedThreadAndAdapter();
+
+      await adapter.deliver('yente@agentmail.to', 'agentmail:yente:thread-1', {
+        kind: 'chat',
+        content: { text: 'hello back' },
+      } as never);
+      socket.emit('message', {
+        type: 'event',
+        eventType: 'message.received',
+        eventId: 'evt-fast-reply',
+        message: {
+          inboxId: 'yente@agentmail.to',
+          messageId: 'm-fast-reply',
+          threadId: 'thread-1',
+          from_: 'reservations@toyoeatery.com',
+          subject: 'Re: Reservation inquiry',
+          text: 'Confirmed.',
+        },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(inbound).toHaveLength(2);
+      const row = getDb()
+        .prepare(`SELECT status, route_reason FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-fast-reply') as { status: string; route_reason: string | null };
+      expect(row).toEqual({ status: 'routed', route_reason: 'reply_context_exception' });
+    });
+
+    it('still sends successfully when the outbound route-state write fails', async () => {
+      const { adapter } = await seedRoutedThreadAndAdapter();
+
+      getDb()
+        .prepare(
+          `CREATE TRIGGER fail_outbound_record BEFORE INSERT ON agentmail_message_routes
+             WHEN NEW.status = 'suppressed' AND NEW.last_error = 'label:nanoclaw:outbound'
+               AND NEW.sender_email = 'yente@agentmail.to'
+            BEGIN SELECT RAISE(ABORT, 'injected failure'); END`,
+        )
+        .run();
+
+      const warnSpy = vi.spyOn(log, 'warn');
+      await expect(
+        adapter.deliver('yente@agentmail.to', 'agentmail:yente:thread-1', {
+          kind: 'chat',
+          content: { text: 'hello back' },
+        } as never),
+      ).resolves.toBe('reply-1');
+      expect(
+        warnSpy.mock.calls.filter(([message]) => message === 'AgentMail outbound route-state record failed'),
+      ).toHaveLength(1);
+    });
+
+    it('prefers the provider-returned thread id when the send response carries one', async () => {
+      const { adapter } = await seedRoutedThreadAndAdapter();
+      vi.mocked(fake.replyToMessage).mockImplementation(async () => ({
+        messageId: 'reply-9',
+        threadId: 'thread-9',
+      }));
+
+      await adapter.deliver('yente@agentmail.to', 'agentmail:yente:thread-1', {
+        kind: 'chat',
+        content: { text: 'hello back' },
+      } as never);
+
+      const row = getDb()
+        .prepare(`SELECT agentmail_thread_id FROM agentmail_message_routes WHERE message_id = ?`)
+        .get('reply-9') as { agentmail_thread_id: string | null };
+      expect(row.agentmail_thread_id).toBe('thread-9');
+    });
+
+    it('keeps the deliver-time outbound row untouched when catch-up later lists the sent message', async () => {
+      const { adapter, socket } = await seedRoutedThreadAndAdapter();
+
+      await adapter.deliver('yente@agentmail.to', 'agentmail:yente:thread-1', {
+        kind: 'chat',
+        content: { text: 'hello back' },
+      } as never);
+
+      vi.mocked(fake.listMessages).mockImplementation(async (inboxId: string) => ({
+        messages:
+          inboxId === 'yente@agentmail.to'
+            ? ([
+                {
+                  inboxId,
+                  messageId: 'reply-1',
+                  threadId: 'thread-1',
+                  from_: 'yente@agentmail.to',
+                  subject: 'Hello',
+                  text: 'hello back',
+                  labels: ['sent', 'nanoclaw:outbound'],
+                },
+              ] as never)
+            : [],
+      }));
+      vi.mocked(fake.getMessage).mockImplementation(
+        async (inboxId: string, messageId: string) =>
+          ({
+            inboxId,
+            messageId,
+            threadId: 'thread-1',
+            from_: 'yente@agentmail.to',
+            subject: 'Hello',
+            text: 'hello back',
+            labels: ['sent', 'nanoclaw:outbound'],
+          }) as never,
+      );
+      socket.emit('message', {
+        type: 'subscribed',
+        inboxIds: ['yente@agentmail.to', 'yente-qa@agentmail.to', 'yente-aidy@agentmail.to'],
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      const rows = getDb()
+        .prepare(`SELECT status, attempts, last_error FROM agentmail_message_routes WHERE message_id = ?`)
+        .all('reply-1') as Array<{ status: string; attempts: number; last_error: string }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toEqual({
+        status: 'suppressed',
+        attempts: 1,
+        last_error: 'label:nanoclaw:outbound',
+      });
+      // Pre-implementation, catch-up has no deliver-time row, so it full-fetches
+      // the sent message (isAgentMailMessageTerminal is checked before getMessage
+      // in catchUp, agentmail.ts:384-385). Post-implementation the row is
+      // terminal and catch-up skips the fetch entirely.
+      expect(vi.mocked(fake.getMessage)).not.toHaveBeenCalledWith('yente@agentmail.to', 'reply-1');
+    });
   });
 
   it('does not re-deliver a routed message when provider label update fails', async () => {

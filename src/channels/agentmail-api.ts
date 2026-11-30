@@ -52,7 +52,7 @@ export type AgentMailApi = {
       labels?: string[];
       headers?: Record<string, string>;
     },
-  ): Promise<{ messageId?: string; message_id?: string }>;
+  ): Promise<{ messageId?: string; message_id?: string; threadId?: string; thread_id?: string }>;
   downloadAttachment(args: {
     inboxId: string;
     messageId: string;
@@ -167,7 +167,7 @@ export function createAgentMailApi(options: AgentMailApiAuthOptions, deps: Agent
         ...(payload.labels ? { labels: payload.labels } : {}),
         ...(payload.headers ? { headers: payload.headers } : {}),
       });
-      return response as { messageId?: string; message_id?: string };
+      return response as { messageId?: string; message_id?: string; threadId?: string; thread_id?: string };
     },
     async downloadAttachment(args) {
       const meta = normalizeAttachmentMetadata(

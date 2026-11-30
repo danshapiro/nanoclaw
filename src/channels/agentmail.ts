@@ -599,7 +599,33 @@ export function createAgentMailAdapter(deps: AgentMailAdapterDeps = {}): Channel
           labels: ['nanoclaw:outbound'],
           headers: { 'Auto-Submitted': 'auto-generated', 'X-NanoClaw-Outbound': '1' },
         });
-        return sent.messageId ?? sent.message_id;
+        const sentMessageId = sent.messageId ?? sent.message_id;
+        const sentThreadId = sent.threadId ?? sent.thread_id ?? context.agentmail_thread_id ?? null;
+        if (sentMessageId) {
+          try {
+            markAgentMailMessageSuppressed({
+              inboxId: route.inboxId,
+              messageId: sentMessageId,
+              eventId: null,
+              agentmailThreadId: sentThreadId,
+              nanoThreadId: threadId ?? context.nano_thread_id ?? '',
+              messagingGroupId: route.messagingGroupId,
+              senderEmail: route.inboxId,
+              subject: '',
+              receivedAt: now(),
+              suppressedAt: now(),
+              reason: 'label:nanoclaw:outbound',
+            });
+          } catch (err) {
+            log.warn('AgentMail outbound route-state record failed', {
+              inboxId: route.inboxId,
+              nanoThreadId: threadId,
+              providerMessageId: sentMessageId,
+              err,
+            });
+          }
+        }
+        return sentMessageId;
       } catch (err) {
         const logFields = {
           inboxId: route.inboxId,
