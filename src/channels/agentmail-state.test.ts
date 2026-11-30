@@ -248,4 +248,53 @@ describe('AgentMail state helpers', () => {
     expect(hasAgentMailOutboundInThread('yente-qa@agentmail.to', 'am-thread-s')).toBe(false);
     expect(hasAgentMailOutboundInThread('yente@agentmail.to', 'am-thread-other')).toBe(false);
   });
+
+  it('rejects routed and blocked rows carrying the outbound label reason as outbound provenance', () => {
+    claimAgentMailMessage(
+      'yente@agentmail.to',
+      'm-routed-label',
+      '2026-06-12T00:00:00.000Z',
+      '2026-06-12T00:05:00.000Z',
+    );
+    recordAgentMailMessageRoute({
+      inboxId: 'yente@agentmail.to',
+      messageId: 'm-routed-label',
+      eventId: null,
+      agentmailThreadId: 'am-thread-pin',
+      nanoThreadId: 'agentmail:yente:am-thread-pin',
+      messagingGroupId: 'mg-agentmail-yente',
+      senderEmail: 'person@example.com',
+      subject: 'Re: Reservation',
+      receivedAt: '2026-06-12T00:00:00.000Z',
+    });
+    markAgentMailMessageRouted('yente@agentmail.to', 'm-routed-label', '2026-06-12T00:01:00.000Z');
+    markAgentMailMessageBlocked({
+      inboxId: 'yente@agentmail.to',
+      messageId: 'm-blocked-label',
+      eventId: null,
+      agentmailThreadId: 'am-thread-pin',
+      nanoThreadId: 'agentmail:yente:am-thread-pin',
+      messagingGroupId: 'mg-agentmail-yente',
+      senderEmail: 'spammer@example.com',
+      subject: 'Cold pitch',
+      receivedAt: '2026-06-12T00:00:00.000Z',
+      blockedAt: '2026-06-12T00:00:00.000Z',
+      reason: 'sender_not_greenlisted:spammer@example.com',
+    });
+    // No production write path can leave an outbound label reason on a routed
+    // or blocked row; direct SQL stages that state to pin the status predicate.
+    const stampOutboundLabel = (messageId: string) =>
+      getDb()
+        .prepare(`UPDATE agentmail_message_routes SET last_error = ? WHERE inbox_id = ? AND message_id = ?`)
+        .run('label:nanoclaw:outbound', 'yente@agentmail.to', messageId);
+    stampOutboundLabel('m-routed-label');
+    stampOutboundLabel('m-blocked-label');
+    const read = (messageId: string) =>
+      getDb()
+        .prepare(`SELECT status, last_error FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', messageId) as { status: string; last_error: string | null };
+    expect(read('m-routed-label')).toEqual({ status: 'routed', last_error: 'label:nanoclaw:outbound' });
+    expect(read('m-blocked-label')).toEqual({ status: 'blocked', last_error: 'label:nanoclaw:outbound' });
+    expect(hasAgentMailOutboundInThread('yente@agentmail.to', 'am-thread-pin')).toBe(false);
+  });
 });
