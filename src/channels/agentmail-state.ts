@@ -225,6 +225,23 @@ export function isAgentMailMessageTerminal(inboxId: string, messageId: string): 
   return Boolean(row);
 }
 
+// Reply-context provenance must only trust provider-attested labels on mail
+// sent from our own inboxes. Header-derived suppression reasons
+// (header:x-nanoclaw-outbound, header:auto-submitted) can appear on forged
+// external mail and must never qualify a thread.
+export function hasAgentMailOutboundInThread(inboxId: string, agentmailThreadId: string): boolean {
+  return (
+    getDb()
+      .prepare(
+        `SELECT 1 FROM agentmail_message_routes
+          WHERE inbox_id = ? AND agentmail_thread_id = ? AND status = 'suppressed'
+            AND last_error IN ('label:nanoclaw:outbound', 'label:sent')
+          LIMIT 1`,
+      )
+      .get(inboxId, agentmailThreadId) != null
+  );
+}
+
 export function findLatestAgentMailReplyContext(
   inboxId: string,
   nanoThreadId: string | null,

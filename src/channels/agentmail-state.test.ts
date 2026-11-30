@@ -8,7 +8,9 @@ import { defaultAgentMailRouteFile, resolveAgentMailRoutes } from './agentmail-c
 import {
   claimAgentMailMessage,
   findLatestAgentMailReplyContext,
+  hasAgentMailOutboundInThread,
   isAgentMailMessageTerminal,
+  markAgentMailMessageBlocked,
   markAgentMailMessageFailed,
   markAgentMailMessageRouted,
   markAgentMailMessageSuppressed,
@@ -183,5 +185,67 @@ describe('AgentMail state helpers', () => {
       receivedAt: '2026-06-12T00:00:00.000Z',
     });
     expect(read().route_reason).toBeNull();
+  });
+
+  it('detects prior outbound mail in a provider thread for the reply-context exception', () => {
+    markAgentMailMessageSuppressed(SUPPRESSED_INPUT);
+    expect(hasAgentMailOutboundInThread('yente@agentmail.to', 'am-thread-s')).toBe(true);
+  });
+
+  it('accepts the provider-applied sent label as outbound provenance', () => {
+    markAgentMailMessageSuppressed({ ...SUPPRESSED_INPUT, messageId: 'm-sent-label', reason: 'label:sent' });
+    expect(hasAgentMailOutboundInThread('yente@agentmail.to', 'am-thread-s')).toBe(true);
+  });
+
+  it('rejects forged header-derived outbound markers as reply-context provenance', () => {
+    markAgentMailMessageSuppressed({
+      ...SUPPRESSED_INPUT,
+      messageId: 'm-forged',
+      senderEmail: 'spammer@example.com',
+      reason: 'header:x-nanoclaw-outbound',
+    });
+    expect(hasAgentMailOutboundInThread('yente@agentmail.to', 'am-thread-s')).toBe(false);
+  });
+
+  it('rejects auto-submitted, blocked, and routed rows as outbound provenance', () => {
+    markAgentMailMessageSuppressed({
+      ...SUPPRESSED_INPUT,
+      messageId: 'm-auto',
+      senderEmail: 'noreply@example.com',
+      reason: 'header:auto-submitted',
+    });
+    markAgentMailMessageBlocked({
+      inboxId: 'yente@agentmail.to',
+      messageId: 'm-blocked',
+      eventId: null,
+      agentmailThreadId: 'am-thread-s',
+      nanoThreadId: 'agentmail:yente:am-thread-s',
+      messagingGroupId: 'mg-agentmail-yente',
+      senderEmail: 'spammer@example.com',
+      subject: 'Cold pitch',
+      receivedAt: '2026-06-12T00:00:00.000Z',
+      blockedAt: '2026-06-12T00:00:00.000Z',
+      reason: 'sender_not_greenlisted:spammer@example.com',
+    });
+    claimAgentMailMessage('yente@agentmail.to', 'm-routed', '2026-06-12T00:00:00.000Z', '2026-06-12T00:05:00.000Z');
+    recordAgentMailMessageRoute({
+      inboxId: 'yente@agentmail.to',
+      messageId: 'm-routed',
+      eventId: null,
+      agentmailThreadId: 'am-thread-s',
+      nanoThreadId: 'agentmail:yente:am-thread-s',
+      messagingGroupId: 'mg-agentmail-yente',
+      senderEmail: 'person@example.com',
+      subject: 'Re: Reservation',
+      receivedAt: '2026-06-12T00:00:00.000Z',
+    });
+    markAgentMailMessageRouted('yente@agentmail.to', 'm-routed', '2026-06-12T00:01:00.000Z');
+    expect(hasAgentMailOutboundInThread('yente@agentmail.to', 'am-thread-s')).toBe(false);
+  });
+
+  it('scopes outbound provenance to the same inbox and provider thread', () => {
+    markAgentMailMessageSuppressed(SUPPRESSED_INPUT);
+    expect(hasAgentMailOutboundInThread('yente-qa@agentmail.to', 'am-thread-s')).toBe(false);
+    expect(hasAgentMailOutboundInThread('yente@agentmail.to', 'am-thread-other')).toBe(false);
   });
 });
