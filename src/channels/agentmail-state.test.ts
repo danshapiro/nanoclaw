@@ -150,7 +150,7 @@ describe('AgentMail state helpers', () => {
     }
   });
 
-  it('records the reply-context route reason and clears it when a later call omits it', () => {
+  it('writes the reply-context route reason only at the terminal routed transition', () => {
     claimAgentMailMessage('yente@agentmail.to', 'm-reason', '2026-06-12T00:00:00.000Z', '2026-06-12T00:05:00.000Z');
     recordAgentMailMessageRoute({
       inboxId: 'yente@agentmail.to',
@@ -162,29 +162,30 @@ describe('AgentMail state helpers', () => {
       senderEmail: 'vendor@example.com',
       subject: 'Re: Reservation',
       receivedAt: '2026-06-12T00:00:00.000Z',
-      routeReason: 'reply_context_exception',
     });
-    const read = () =>
+    const read = (messageId: string) =>
       getDb()
         .prepare(`SELECT route_reason FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
-        .get('yente@agentmail.to', 'm-reason') as { route_reason: string | null };
-    expect(read().route_reason).toBe('reply_context_exception');
+        .get('yente@agentmail.to', messageId) as { route_reason: string | null };
+    expect(read('m-reason').route_reason).toBeNull();
 
-    // A later routing attempt (e.g. a retry after a failed first pass) that does
-    // not pass a routeReason must overwrite the stale value, so the column
-    // always states why the successful attempt was allowed.
+    markAgentMailMessageRouted('yente@agentmail.to', 'm-reason', '2026-06-12T00:00:01.000Z', 'reply_context_exception');
+    expect(read('m-reason').route_reason).toBe('reply_context_exception');
+
+    claimAgentMailMessage('yente@agentmail.to', 'm-ordinary', '2026-06-12T00:00:00.000Z', '2026-06-12T00:05:00.000Z');
     recordAgentMailMessageRoute({
       inboxId: 'yente@agentmail.to',
-      messageId: 'm-reason',
+      messageId: 'm-ordinary',
       eventId: null,
       agentmailThreadId: 'am-thread-r',
       nanoThreadId: 'agentmail:yente:am-thread-r',
       messagingGroupId: 'mg-agentmail-yente',
-      senderEmail: 'vendor@example.com',
-      subject: 'Re: Reservation',
+      senderEmail: 'person@example.com',
+      subject: 'Hello',
       receivedAt: '2026-06-12T00:00:00.000Z',
     });
-    expect(read().route_reason).toBeNull();
+    markAgentMailMessageRouted('yente@agentmail.to', 'm-ordinary', '2026-06-12T00:00:02.000Z');
+    expect(read('m-ordinary').route_reason).toBeNull();
   });
 
   it('detects prior outbound mail in a provider thread for the reply-context exception', () => {

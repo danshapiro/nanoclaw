@@ -309,7 +309,6 @@ export function createAgentMailAdapter(deps: AgentMailAdapterDeps = {}): Channel
         senderEmail: senderEmailForAgentMailMessage(routedMessage),
         subject: routedMessage.subject ?? '',
         receivedAt: routedMessage.timestamp ?? routedMessage.receivedAt ?? routedMessage.createdAt ?? claimedAt,
-        routeReason,
       });
 
       const routeInboundToNanoClaw = setup?.onInboundStrict ?? setup?.onInbound;
@@ -321,7 +320,7 @@ export function createAgentMailAdapter(deps: AgentMailAdapterDeps = {}): Channel
         isGroup: true,
       });
 
-      markAgentMailMessageRouted(message.inboxId, message.messageId, now());
+      markAgentMailMessageRouted(message.inboxId, message.messageId, now(), routeReason);
       if (routeReason) {
         log.info('AgentMail routed message via reply-context exception', {
           inboxId: message.inboxId,

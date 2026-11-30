@@ -158,7 +158,7 @@ export function markAgentMailMessageSuppressed(
     .run(input);
 }
 
-export function recordAgentMailMessageRoute(input: AgentMailMessageRouteInput & { routeReason?: string | null }): void {
+export function recordAgentMailMessageRoute(input: AgentMailMessageRouteInput): void {
   getDb()
     .prepare(
       `UPDATE agentmail_message_routes
@@ -168,24 +168,29 @@ export function recordAgentMailMessageRoute(input: AgentMailMessageRouteInput & 
                messaging_group_id = @messagingGroupId,
                sender_email = @senderEmail,
                subject = @subject,
-               received_at = @receivedAt,
-               route_reason = @routeReason
+               received_at = @receivedAt
          WHERE inbox_id = @inboxId AND message_id = @messageId`,
     )
-    .run({ ...input, routeReason: input.routeReason ?? null });
+    .run(input);
 }
 
-export function markAgentMailMessageRouted(inboxId: string, messageId: string, routedAt: string): void {
+export function markAgentMailMessageRouted(
+  inboxId: string,
+  messageId: string,
+  routedAt: string,
+  routeReason?: string | null,
+): void {
   getDb()
     .prepare(
       `UPDATE agentmail_message_routes
           SET status = 'routed',
-              routed_at = ?,
+              routed_at = @routedAt,
+              route_reason = @routeReason,
               lease_expires_at = NULL,
               last_error = NULL
-        WHERE inbox_id = ? AND message_id = ?`,
+        WHERE inbox_id = @inboxId AND message_id = @messageId`,
     )
-    .run(routedAt, inboxId, messageId);
+    .run({ inboxId, messageId, routedAt, routeReason: routeReason ?? null });
 }
 
 export function markAgentMailMessageFailed(inboxId: string, messageId: string, failedAt: string, error: string): void {
