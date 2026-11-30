@@ -1155,7 +1155,7 @@ and the cast at line 165 to:
       return response as { messageId?: string; message_id?: string; threadId?: string; thread_id?: string };
 ```
 
-In `src/channels/agentmail.ts`, replace the body of `deliver()`'s try block (lines 543-551) with:
+In `src/channels/agentmail.ts`, keep the `api.replyToMessage(...)` call in `deliver()`'s try block exactly as it is (lines 543-550) — the send itself must not change. Replace only the final `return sent.messageId ?? sent.message_id;` line of the try block with:
 
 ```ts
         const sentMessageId = sent.messageId ?? sent.message_id;
@@ -1231,9 +1231,9 @@ Expected: PASS (exit 0)
 
 - [ ] **Step 2: Run lint and compare to baseline**
 
-Run: `pnpm lint 2>&1 | tail -3`
+Run: `pnpm lint`
 
-Expected: exit 0 with `0 errors`; the warning count must not exceed the baseline's 195 warnings. If new warnings appear in the touched files, fix the code (not the config) before committing anything.
+Expected: the command exits 0 and reports `0 errors`; the warning count must not exceed the baseline's 195 warnings. If new warnings appear in the touched files, fix the code (not the config) before committing anything. (Do not pipe this command — a pipe would report the final pipe stage's exit status, not lint's.)
 
 - [ ] **Step 3: Run the full host suite and attribute failures**
 
