@@ -50,6 +50,8 @@ type AgentMailAdapterDeps = {
   now?: () => string;
 };
 
+type AgentMailReplyContextDecision = true | false | 'defer';
+
 export function createAgentMailAdapter(deps: AgentMailAdapterDeps = {}): ChannelAdapter | null {
   const env = deps.env ?? process.env;
   if (env.AGENTMAIL_ENABLED !== '1') return null;
@@ -161,7 +163,7 @@ export function createAgentMailAdapter(deps: AgentMailAdapterDeps = {}): Channel
     const senderAuthPolicy = senderAuthPolicies.get(senderEmail);
     let routeReason: string | null = null;
 
-    const viaReplyContextException = async (): Promise<boolean> => {
+    const viaReplyContextException = async (): Promise<AgentMailReplyContextDecision> => {
       if (replyContextExceptionDisabled || !message.threadId) return false;
       if (senderEmail === route.inboxId.toLowerCase()) return false;
       if (hasAgentMailOutboundInThread(message.inboxId, message.threadId)) return true;
@@ -177,12 +179,14 @@ export function createAgentMailAdapter(deps: AgentMailAdapterDeps = {}): Channel
           source,
           err,
         });
-        return false;
+        return 'defer';
       }
     };
 
     if (!senderAuthPolicy) {
-      if (await viaReplyContextException()) {
+      const replyContextDecision = await viaReplyContextException();
+      if (replyContextDecision === 'defer') return;
+      if (replyContextDecision) {
         routeReason = 'reply_context_exception';
       } else {
         const blockedAt = now();
@@ -229,7 +233,9 @@ export function createAgentMailAdapter(deps: AgentMailAdapterDeps = {}): Channel
         trustedAuthServers,
       );
       if (!authEvaluation.allowed) {
-        if (await viaReplyContextException()) {
+        const replyContextDecision = await viaReplyContextException();
+        if (replyContextDecision === 'defer') return;
+        if (replyContextDecision) {
           routeReason = 'reply_context_exception';
         } else {
           const blockedAt = now();
