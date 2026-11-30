@@ -163,6 +163,7 @@ export function createAgentMailAdapter(deps: AgentMailAdapterDeps = {}): Channel
 
     const viaReplyContextException = async (): Promise<boolean> => {
       if (replyContextExceptionDisabled || !message.threadId) return false;
+      if (senderEmail === route.inboxId.toLowerCase()) return false;
       if (hasAgentMailOutboundInThread(message.inboxId, message.threadId)) return true;
       try {
         const thread = await api.getThread(message.inboxId, message.threadId);

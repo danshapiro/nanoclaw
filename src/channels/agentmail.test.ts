@@ -892,6 +892,53 @@ describe('AgentMail adapter', () => {
       expect(row?.status).toBe('blocked');
     });
 
+    it('blocks a self-addressed degraded outbound from the reply-context exception', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+
+      await adapter.setup(setupCollector(inbound));
+      markAgentMailMessageSuppressed({
+        ...OUTBOUND_SEED,
+        messageId: 'm-self-outbound',
+        agentmailThreadId: 'thread-self',
+        nanoThreadId: 'agentmail:yente:thread-self',
+      });
+      socket.emit('message', {
+        type: 'event',
+        eventType: 'message.received',
+        eventId: 'event-self-degraded',
+        message: {
+          inboxId: 'yente@agentmail.to',
+          messageId: 'm-self-degraded',
+          threadId: 'thread-self',
+          from_: 'yente@agentmail.to',
+          subject: 'Re: Reservation inquiry',
+          text: 'Do you have a table?',
+        },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(inbound).toHaveLength(0);
+      const row = getDb()
+        .prepare(
+          `SELECT status, route_reason, last_error FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`,
+        )
+        .get('yente@agentmail.to', 'm-self-degraded') as
+        | { status: string; route_reason: string | null; last_error: string }
+        | undefined;
+      expect(row).toEqual({
+        status: 'blocked',
+        route_reason: null,
+        last_error: 'sender_not_greenlisted:yente@agentmail.to',
+      });
+    });
+
     async function seedRoutedThreadAndAdapter() {
       const socket = new FakeSocket();
       fake = fakeApi(socket);
