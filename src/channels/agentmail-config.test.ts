@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  AGENTMAIL_REPLY_CONTEXT_EXCEPTION_DISABLED_ENV,
+  agentMailReplyContextExceptionDisabledFromEnv,
   agentMailSenderAuthPoliciesFromEnv,
   buildAgentMailInboundContent,
   defaultAgentMailRouteFile,
@@ -233,5 +235,29 @@ describe('AgentMail route config', () => {
       From: 'Provider Sender <provider@example.com>',
       Subject: 'Provider subject',
     });
+  });
+
+  it('enables the reply-context exception unless the kill switch is exactly 1', () => {
+    expect(agentMailReplyContextExceptionDisabledFromEnv({})).toBe(false);
+    expect(
+      agentMailReplyContextExceptionDisabledFromEnv({
+        [AGENTMAIL_REPLY_CONTEXT_EXCEPTION_DISABLED_ENV]: '1',
+      }),
+    ).toBe(true);
+    expect(
+      agentMailReplyContextExceptionDisabledFromEnv({
+        [AGENTMAIL_REPLY_CONTEXT_EXCEPTION_DISABLED_ENV]: ' 1 ',
+      }),
+    ).toBe(true);
+    expect(
+      agentMailReplyContextExceptionDisabledFromEnv({
+        [AGENTMAIL_REPLY_CONTEXT_EXCEPTION_DISABLED_ENV]: 'true',
+      }),
+    ).toBe(false);
+    expect(
+      agentMailReplyContextExceptionDisabledFromEnv({
+        [AGENTMAIL_REPLY_CONTEXT_EXCEPTION_DISABLED_ENV]: '0',
+      }),
+    ).toBe(false);
   });
 });

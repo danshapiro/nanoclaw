@@ -253,6 +253,14 @@ export function agentMailTrustedAuthServersFromEnv(env: NodeJS.ProcessEnv): Set<
   return new Set(values);
 }
 
+export const AGENTMAIL_REPLY_CONTEXT_EXCEPTION_DISABLED_ENV = 'AGENTMAIL_REPLY_CONTEXT_EXCEPTION_DISABLED';
+
+// Kill switch, DISCORD_CATCHUP_DISABLED style: exact '1' after trimming; any
+// other value (including garbage) leaves the reply-context exception enabled.
+export function agentMailReplyContextExceptionDisabledFromEnv(env: NodeJS.ProcessEnv): boolean {
+  return env[AGENTMAIL_REPLY_CONTEXT_EXCEPTION_DISABLED_ENV]?.trim() === '1';
+}
+
 export function agentMailSenderAuthPoliciesFromEnv(env: NodeJS.ProcessEnv): Map<string, AgentMailSenderAuthPolicy> {
   const raw = env[AGENTMAIL_SENDER_GREENLIST_ENV]?.trim() ?? '';
   if (!raw) return new Map();
