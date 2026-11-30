@@ -11,6 +11,7 @@ import type { ChannelSetup, OutboundMessage } from './adapter.js';
 import { agentMailClientOptions } from './agentmail-api.js';
 import type { AgentMailApi, AgentMailSocketLike } from './agentmail-api.js';
 import { agentMailChannelFactory, createAgentMailAdapter } from './agentmail.js';
+import { markAgentMailMessageSuppressed } from './agentmail-state.js';
 import { stageInboundAttachmentBuffer } from '../yente/attachments.js';
 
 class FakeSocket extends EventEmitter implements AgentMailSocketLike {
@@ -70,6 +71,7 @@ function fakeApi(socket: FakeSocket): AgentMailApi & {
       },
     ),
     downloadAttachment: vi.fn(),
+    getThread: vi.fn(),
   } as AgentMailApi & {
     replies: Array<{
       inboxId: string;
@@ -458,6 +460,436 @@ describe('AgentMail adapter', () => {
       status: 'blocked',
       sender_email: 'dan@danshapiro.com',
       last_error: 'sender_auth_failed:dan@danshapiro.com:dkim_pass-aligned_required',
+    });
+  });
+
+  describe('reply-context exception', () => {
+    const OUTBOUND_SEED = {
+      inboxId: 'yente@agentmail.to',
+      messageId: 'm-outbound',
+      eventId: null,
+      agentmailThreadId: 'thread-vendor',
+      nanoThreadId: 'agentmail:yente:thread-vendor',
+      messagingGroupId: 'mg-agentmail-yente',
+      senderEmail: 'yente@agentmail.to',
+      subject: 'Reservation inquiry',
+      receivedAt: '2026-06-12T00:00:00.000Z',
+      suppressedAt: '2026-06-12T00:00:00.000Z',
+      reason: 'label:nanoclaw:outbound',
+    };
+
+    function vendorReply(threadId = 'thread-vendor', messageId = 'm-vendor-reply') {
+      return {
+        type: 'event',
+        eventType: 'message.received',
+        eventId: `event-${messageId}`,
+        message: {
+          inboxId: 'yente@agentmail.to',
+          messageId,
+          threadId,
+          from_: 'reservations@toyoeatery.com',
+          subject: 'Re: Reservation inquiry',
+          text: 'We have a table at 7pm.',
+        },
+      };
+    }
+
+    it('routes a non-greenlisted reply in a thread where Yente sent outbound mail', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+      const infoSpy = vi.spyOn(log, 'info');
+
+      await adapter.setup(setupCollector(inbound));
+      markAgentMailMessageSuppressed(OUTBOUND_SEED);
+      socket.emit('message', vendorReply());
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(inbound).toHaveLength(1);
+      expect(inbound[0][0]).toBe('yente@agentmail.to');
+      const row = getDb()
+        .prepare(`SELECT status, route_reason FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-vendor-reply') as { status: string; route_reason: string | null };
+      expect(row).toEqual({ status: 'routed', route_reason: 'reply_context_exception' });
+      expect(fake.updateLabels).toHaveBeenCalledWith('yente@agentmail.to', 'm-vendor-reply', {
+        add: ['nanoclaw:routed'],
+        remove: ['unread'],
+      });
+      expect(
+        infoSpy.mock.calls.filter(([message]) => message === 'AgentMail routed message via reply-context exception'),
+      ).toHaveLength(1);
+    });
+
+    it('still blocks reply-context senders when the exception is disabled', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: {
+          ...BASE_AGENTMAIL_ENV,
+          AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV,
+          AGENTMAIL_REPLY_CONTEXT_EXCEPTION_DISABLED: '1',
+        },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+
+      await adapter.setup(setupCollector(inbound));
+      markAgentMailMessageSuppressed(OUTBOUND_SEED);
+      socket.emit('message', vendorReply());
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(inbound).toHaveLength(0);
+      const row = getDb()
+        .prepare(
+          `SELECT status, route_reason, last_error FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`,
+        )
+        .get('yente@agentmail.to', 'm-vendor-reply') as
+        | { status: string; route_reason: string | null; last_error: string }
+        | undefined;
+      expect(row).toEqual({
+        status: 'blocked',
+        route_reason: null,
+        last_error: 'sender_not_greenlisted:reservations@toyoeatery.com',
+      });
+    });
+
+    it('blocks non-greenlisted senders in threads without prior outbound mail', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+
+      await adapter.setup(setupCollector(inbound));
+      markAgentMailMessageSuppressed(OUTBOUND_SEED);
+      socket.emit('message', vendorReply('thread-cold', 'm-cold'));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(inbound).toHaveLength(0);
+      const row = getDb()
+        .prepare(`SELECT status FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-cold') as { status: string } | undefined;
+      expect(row?.status).toBe('blocked');
+    });
+
+    it('routes a greenlisted sender failing its auth policy in an outbound thread', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+
+      await adapter.setup(setupCollector(inbound));
+      markAgentMailMessageSuppressed({
+        ...OUTBOUND_SEED,
+        agentmailThreadId: 'thread-dan',
+        nanoThreadId: 'agentmail:yente:thread-dan',
+      });
+      socket.emit('message', {
+        type: 'event',
+        eventType: 'message.received',
+        eventId: 'event-dan-reply',
+        message: {
+          inboxId: 'yente@agentmail.to',
+          messageId: 'm-dan-reply',
+          threadId: 'thread-dan',
+          from_: 'dan@danshapiro.com',
+          subject: 'Re: Reservation inquiry',
+          text: 'Great, book it.',
+        },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(inbound).toHaveLength(1);
+      const row = getDb()
+        .prepare(`SELECT status, route_reason FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-dan-reply') as { status: string; route_reason: string | null };
+      expect(row).toEqual({ status: 'routed', route_reason: 'reply_context_exception' });
+    });
+
+    it('still suppresses auto-submitted replies in outbound threads before the exception', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+
+      await adapter.setup(setupCollector(inbound));
+      markAgentMailMessageSuppressed(OUTBOUND_SEED);
+      socket.emit('message', {
+        type: 'event',
+        eventType: 'message.received',
+        eventId: 'event-auto-reply',
+        message: {
+          inboxId: 'yente@agentmail.to',
+          messageId: 'm-auto-reply',
+          threadId: 'thread-vendor',
+          from_: 'reservations@toyoeatery.com',
+          subject: 'Out of office',
+          text: 'We are closed.',
+          headers: { 'Auto-Submitted': 'auto-generated' },
+        },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(inbound).toHaveLength(0);
+      const row = getDb()
+        .prepare(`SELECT status, last_error FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-auto-reply') as { status: string; last_error: string } | undefined;
+      expect(row?.status).toBe('suppressed');
+      expect(row?.last_error).toBe('header:auto-submitted');
+    });
+
+    it('does not treat forged header-only outbound markers as reply-context provenance', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+
+      await adapter.setup(setupCollector(inbound));
+      markAgentMailMessageSuppressed({
+        ...OUTBOUND_SEED,
+        agentmailThreadId: 'thread-forged',
+        nanoThreadId: 'agentmail:yente:thread-forged',
+        senderEmail: 'spammer@example.com',
+        reason: 'header:x-nanoclaw-outbound',
+      });
+      socket.emit('message', vendorReply('thread-forged', 'm-forged-reply'));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(inbound).toHaveLength(0);
+      const row = getDb()
+        .prepare(`SELECT status FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-forged-reply') as { status: string } | undefined;
+      expect(row?.status).toBe('blocked');
+    });
+
+    it('routes a reply that catch-up processes after the outbound in the same page', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+
+      vi.mocked(fake.listMessages).mockImplementation(async (inboxId: string) => ({
+        messages:
+          inboxId === 'yente@agentmail.to'
+            ? ([
+                {
+                  inboxId,
+                  messageId: 'm-vendor-reply',
+                  threadId: 'thread-catchup',
+                  from_: 'reservations@toyoeatery.com',
+                  subject: 'Re: Reservation inquiry',
+                  text: 'We have a table at 7pm.',
+                },
+                {
+                  inboxId,
+                  messageId: 'm-outbound-catchup',
+                  threadId: 'thread-catchup',
+                  from_: 'yente@agentmail.to',
+                  subject: 'Reservation inquiry',
+                  text: 'Do you have a table?',
+                  labels: ['sent', 'nanoclaw:outbound'],
+                },
+              ] as never)
+            : [],
+      }));
+      vi.mocked(fake.getMessage).mockImplementation(async (inboxId: string, messageId: string) => {
+        if (messageId === 'm-outbound-catchup') {
+          return {
+            inboxId,
+            messageId,
+            threadId: 'thread-catchup',
+            from_: 'yente@agentmail.to',
+            subject: 'Reservation inquiry',
+            text: 'Do you have a table?',
+            labels: ['sent', 'nanoclaw:outbound'],
+          } as never;
+        }
+        return {
+          inboxId,
+          messageId,
+          threadId: 'thread-catchup',
+          from_: 'reservations@toyoeatery.com',
+          subject: 'Re: Reservation inquiry',
+          text: 'We have a table at 7pm.',
+        } as never;
+      });
+
+      await adapter.setup(setupCollector(inbound));
+      socket.emit('message', {
+        type: 'subscribed',
+        inboxIds: ['yente@agentmail.to', 'yente-qa@agentmail.to', 'yente-aidy@agentmail.to'],
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(inbound).toHaveLength(1);
+      const outboundRow = getDb()
+        .prepare(`SELECT status FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-outbound-catchup') as { status: string } | undefined;
+      expect(outboundRow?.status).toBe('suppressed');
+      const replyRow = getDb()
+        .prepare(`SELECT status, route_reason FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-vendor-reply') as { status: string; route_reason: string | null };
+      expect(replyRow).toEqual({ status: 'routed', route_reason: 'reply_context_exception' });
+    });
+
+    it('falls back to the provider thread when no local outbound row exists yet', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+      const infoSpy = vi.spyOn(log, 'info');
+
+      await adapter.setup(setupCollector(inbound));
+      vi.mocked(fake.getThread).mockImplementation(async () => ({
+        messages: [
+          {
+            inboxId: 'yente@agentmail.to',
+            messageId: 'm-helper-outbound',
+            threadId: 'thread-race',
+            from_: 'yente@agentmail.to',
+            subject: 'Reservation inquiry',
+            text: 'Do you have a table?',
+            labels: ['sent', 'nanoclaw:outbound'],
+          },
+        ] as never,
+      }));
+      socket.emit('message', vendorReply('thread-race', 'm-race-reply'));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(fake.getThread).toHaveBeenCalledWith('yente@agentmail.to', 'thread-race');
+      expect(inbound).toHaveLength(1);
+      const row = getDb()
+        .prepare(`SELECT status, route_reason FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-race-reply') as { status: string; route_reason: string | null };
+      expect(row).toEqual({ status: 'routed', route_reason: 'reply_context_exception' });
+      expect(
+        infoSpy.mock.calls.filter(([message]) => message === 'AgentMail routed message via reply-context exception'),
+      ).toHaveLength(1);
+    });
+
+    it('blocks the provider fallback when the thread has no labeled outbound message', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+
+      await adapter.setup(setupCollector(inbound));
+      vi.mocked(fake.getThread).mockImplementation(async () => ({
+        messages: [
+          {
+            inboxId: 'yente@agentmail.to',
+            messageId: 'm-stranger',
+            threadId: 'thread-stranger',
+            from_: 'stranger@example.com',
+            subject: 'Cold pitch',
+            text: 'Buy now',
+            labels: ['received'],
+          },
+        ] as never,
+      }));
+      socket.emit('message', vendorReply('thread-stranger', 'm-stranger-reply'));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(inbound).toHaveLength(0);
+      const row = getDb()
+        .prepare(`SELECT status, last_error FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-stranger-reply') as { status: string; last_error: string } | undefined;
+      expect(row?.status).toBe('blocked');
+    });
+
+    it('blocks, with a warning, when the provider fallback fetch fails', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+      const warnSpy = vi.spyOn(log, 'warn');
+
+      await adapter.setup(setupCollector(inbound));
+      vi.mocked(fake.getThread).mockImplementation(async () => {
+        throw new Error('provider unavailable');
+      });
+      socket.emit('message', vendorReply('thread-down', 'm-down-reply'));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(inbound).toHaveLength(0);
+      const row = getDb()
+        .prepare(`SELECT status FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-down-reply') as { status: string } | undefined;
+      expect(row?.status).toBe('blocked');
+      expect(
+        warnSpy.mock.calls.filter(([message]) => message === 'AgentMail reply-context provider fallback failed'),
+      ).toHaveLength(1);
+    });
+
+    it('never treats an unlabelled self-addressed thread message as outbound provenance', async () => {
+      const socket = new FakeSocket();
+      fake = fakeApi(socket);
+      const inbound: Parameters<ChannelSetup['onInbound']>[] = [];
+      const adapter = createAgentMailAdapter({
+        api: fake,
+        env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
+        now: () => '2026-06-12T00:00:00.000Z',
+      })!;
+
+      await adapter.setup(setupCollector(inbound));
+      vi.mocked(fake.getThread).mockImplementation(async () => ({
+        messages: [
+          {
+            inboxId: 'yente@agentmail.to',
+            messageId: 'm-forged-self',
+            threadId: 'thread-forged-fallback',
+            from_: 'yente@agentmail.to',
+            subject: 'Re: Reservation inquiry',
+            text: 'Let me in.',
+            labels: ['received'],
+          },
+        ] as never,
+      }));
+      socket.emit('message', vendorReply('thread-forged-fallback', 'm-forged-fallback-reply'));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(inbound).toHaveLength(0);
+      const row = getDb()
+        .prepare(`SELECT status FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-forged-fallback-reply') as { status: string } | undefined;
+      expect(row?.status).toBe('blocked');
     });
   });
 

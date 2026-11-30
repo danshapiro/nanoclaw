@@ -3,13 +3,16 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 
-const agentMailTestState = vi.hoisted(() => ({ getAttachment: vi.fn() }));
+const agentMailTestState = vi.hoisted(() => ({ getAttachment: vi.fn(), getThread: vi.fn() }));
 vi.mock('agentmail', async (importOriginal) => {
   const actual = await importOriginal<typeof import('agentmail')>();
   return {
     ...actual,
     AgentMailClient: class {
-      inboxes = { messages: { getAttachment: agentMailTestState.getAttachment } };
+      inboxes = {
+        messages: { getAttachment: agentMailTestState.getAttachment },
+        threads: { get: agentMailTestState.getThread },
+      };
     },
   };
 });
@@ -448,5 +451,32 @@ describe('AgentMail attachment downloads', () => {
       await pending.catch(() => undefined);
       await fs.rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('AgentMail thread fetch', () => {
+  it('normalizes provider thread messages for the reply-context fallback', async () => {
+    agentMailTestState.getThread.mockResolvedValueOnce({
+      thread_id: 'thread-1',
+      messages: [
+        {
+          inbox_id: 'yente@agentmail.to',
+          message_id: 'm-out-1',
+          thread_id: 'thread-1',
+          from_: 'yente@agentmail.to',
+          labels: ['sent', 'nanoclaw:outbound'],
+        },
+      ],
+    });
+    const api = createAgentMailApi({ mode: 'api-key', apiKey: 'test-key' });
+    const thread = await api.getThread('yente@agentmail.to', 'thread-1');
+    expect(agentMailTestState.getThread).toHaveBeenCalledWith('yente@agentmail.to', 'thread-1');
+    expect(thread.messages).toHaveLength(1);
+    expect(thread.messages[0]).toMatchObject({
+      inboxId: 'yente@agentmail.to',
+      messageId: 'm-out-1',
+      threadId: 'thread-1',
+      labels: ['sent', 'nanoclaw:outbound'],
+    });
   });
 });

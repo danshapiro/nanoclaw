@@ -40,6 +40,7 @@ export type AgentMailApi = {
     },
   ): Promise<{ messages: AgentMailMessageLike[]; nextPageToken?: string }>;
   getMessage(inboxId: string, messageId: string): Promise<AgentMailMessageLike>;
+  getThread(inboxId: string, threadId: string): Promise<{ messages: AgentMailMessageLike[] }>;
   updateLabels(inboxId: string, messageId: string, labels: { add: string[]; remove: string[] }): Promise<void>;
   replyToMessage(
     inboxId: string,
@@ -147,6 +148,10 @@ export function createAgentMailApi(options: AgentMailApiAuthOptions, deps: Agent
     },
     async getMessage(inboxId, messageId) {
       return normalizeMessage(await client.inboxes.messages.get(inboxId, messageId));
+    },
+    async getThread(inboxId, threadId) {
+      const response = await client.inboxes.threads.get(inboxId, threadId);
+      return { messages: (response.messages ?? []).map((message) => normalizeMessage(message)) };
     },
     async updateLabels(inboxId, messageId, labels) {
       await client.inboxes.messages.update(inboxId, messageId, {

@@ -13,6 +13,7 @@ import {
   agentMailSenderAuthPoliciesFromEnv,
   agentMailTrustedAuthServersFromEnv,
   agentMailEventTypesFromEnv,
+  agentMailReplyContextExceptionDisabledFromEnv,
   buildAgentMailInboundContent,
   catchupMaxPagesFromEnv,
   catchupPageLimitFromEnv,
@@ -30,6 +31,7 @@ import {
 import {
   claimAgentMailMessage,
   findLatestAgentMailReplyContext,
+  hasAgentMailOutboundInThread,
   isAgentMailMessageTerminal,
   markAgentMailMessageFailed,
   markAgentMailMessageBlocked,
@@ -69,6 +71,7 @@ export function createAgentMailAdapter(deps: AgentMailAdapterDeps = {}): Channel
   const routeLeaseMs = positiveIntegerEnv(env, 'AGENTMAIL_ROUTE_LEASE_MS', DEFAULT_AGENTMAIL_ROUTE_LEASE_MS);
   const senderAuthPolicies = agentMailSenderAuthPoliciesFromEnv(env);
   const trustedAuthServers = agentMailTrustedAuthServersFromEnv(env);
+  const replyContextExceptionDisabled = agentMailReplyContextExceptionDisabledFromEnv(env);
   const catchupIntervalMs = positiveIntegerEnv(
     env,
     'AGENTMAIL_CATCHUP_INTERVAL_MS',
@@ -98,6 +101,15 @@ export function createAgentMailAdapter(deps: AgentMailAdapterDeps = {}): Channel
       });
     routeQueues.set(key, next);
     return next;
+  }
+
+  function threadHasProviderOutbound(thread: { messages: AgentMailMessageLike[] }, inboxId: string): boolean {
+    const wanted = inboxId.toLowerCase();
+    return thread.messages.some((message) => {
+      const from = senderEmailForAgentMailMessage(message);
+      const labels = new Set((message.labels ?? []).map((label) => label.toLowerCase()));
+      return from === wanted && (labels.has('sent') || labels.has('nanoclaw:outbound'));
+    });
   }
 
   async function routeMessage(message: AgentMailMessageLike, source: 'websocket' | 'catchup'): Promise<void> {
@@ -147,87 +159,116 @@ export function createAgentMailAdapter(deps: AgentMailAdapterDeps = {}): Channel
 
     const senderEmail = senderEmailForAgentMailMessage(message);
     const senderAuthPolicy = senderAuthPolicies.get(senderEmail);
-    if (!senderAuthPolicy) {
-      const blockedAt = now();
-      const nanoThreadId = nanoThreadIdForAgentMailMessage(route, message);
-      const reason = `sender_not_greenlisted:${senderEmail}`;
-      markAgentMailMessageBlocked({
-        inboxId: message.inboxId,
-        messageId: message.messageId,
-        eventId: message.eventId ?? null,
-        agentmailThreadId: message.threadId ?? null,
-        nanoThreadId,
-        messagingGroupId: route.messagingGroupId,
-        senderEmail,
-        subject: message.subject ?? '',
-        receivedAt: message.timestamp ?? message.receivedAt ?? message.createdAt ?? blockedAt,
-        blockedAt,
-        reason,
-      });
-      log.warn('AgentMail message blocked by sender greenlist', {
-        inboxId: message.inboxId,
-        messageId: message.messageId,
-        senderEmail,
-        source,
-      });
-      try {
-        await api.updateLabels(message.inboxId, message.messageId, {
-          add: ['nanoclaw:blocked-sender'],
-          remove: ['unread'],
-        });
-      } catch (err) {
-        log.warn('AgentMail label update failed after sender-greenlist block', {
-          inboxId: message.inboxId,
-          messageId: message.messageId,
-          err,
-        });
-      }
-      return;
-    }
+    let routeReason: string | null = null;
 
-    const authEvaluation = evaluateAgentMailSenderAuthPolicy(
-      message,
-      senderEmail,
-      senderAuthPolicy,
-      trustedAuthServers,
-    );
-    if (!authEvaluation.allowed) {
-      const blockedAt = now();
-      const nanoThreadId = nanoThreadIdForAgentMailMessage(route, message);
-      markAgentMailMessageBlocked({
-        inboxId: message.inboxId,
-        messageId: message.messageId,
-        eventId: message.eventId ?? null,
-        agentmailThreadId: message.threadId ?? null,
-        nanoThreadId,
-        messagingGroupId: route.messagingGroupId,
-        senderEmail,
-        subject: message.subject ?? '',
-        receivedAt: message.timestamp ?? message.receivedAt ?? message.createdAt ?? blockedAt,
-        blockedAt,
-        reason: authEvaluation.reason,
-      });
-      log.warn('AgentMail message blocked by sender authentication policy', {
-        inboxId: message.inboxId,
-        messageId: message.messageId,
-        senderEmail,
-        source,
-        authservId: authEvaluation.authservId,
-        detail: authEvaluation.detail,
-      });
+    const viaReplyContextException = async (): Promise<boolean> => {
+      if (replyContextExceptionDisabled || !message.threadId) return false;
+      if (hasAgentMailOutboundInThread(message.inboxId, message.threadId)) return true;
       try {
-        await api.updateLabels(message.inboxId, message.messageId, {
-          add: ['nanoclaw:blocked-auth'],
-          remove: ['unread'],
-        });
+        const thread = await api.getThread(message.inboxId, message.threadId);
+        return threadHasProviderOutbound(thread, message.inboxId);
       } catch (err) {
-        log.warn('AgentMail label update failed after sender-auth block', {
+        log.warn('AgentMail reply-context provider fallback failed', {
           inboxId: message.inboxId,
           messageId: message.messageId,
+          threadId: message.threadId,
+          senderEmail,
+          source,
           err,
         });
+        return false;
       }
-      return;
+    };
+
+    if (!senderAuthPolicy) {
+      if (await viaReplyContextException()) {
+        routeReason = 'reply_context_exception';
+      } else {
+        const blockedAt = now();
+        const nanoThreadId = nanoThreadIdForAgentMailMessage(route, message);
+        const reason = `sender_not_greenlisted:${senderEmail}`;
+        markAgentMailMessageBlocked({
+          inboxId: message.inboxId,
+          messageId: message.messageId,
+          eventId: message.eventId ?? null,
+          agentmailThreadId: message.threadId ?? null,
+          nanoThreadId,
+          messagingGroupId: route.messagingGroupId,
+          senderEmail,
+          subject: message.subject ?? '',
+          receivedAt: message.timestamp ?? message.receivedAt ?? message.createdAt ?? blockedAt,
+          blockedAt,
+          reason,
+        });
+        log.warn('AgentMail message blocked by sender greenlist', {
+          inboxId: message.inboxId,
+          messageId: message.messageId,
+          senderEmail,
+          source,
+        });
+        try {
+          await api.updateLabels(message.inboxId, message.messageId, {
+            add: ['nanoclaw:blocked-sender'],
+            remove: ['unread'],
+          });
+        } catch (err) {
+          log.warn('AgentMail label update failed after sender-greenlist block', {
+            inboxId: message.inboxId,
+            messageId: message.messageId,
+            err,
+          });
+        }
+        return;
+      }
+    } else {
+      const authEvaluation = evaluateAgentMailSenderAuthPolicy(
+        message,
+        senderEmail,
+        senderAuthPolicy,
+        trustedAuthServers,
+      );
+      if (!authEvaluation.allowed) {
+        if (await viaReplyContextException()) {
+          routeReason = 'reply_context_exception';
+        } else {
+          const blockedAt = now();
+          const nanoThreadId = nanoThreadIdForAgentMailMessage(route, message);
+          markAgentMailMessageBlocked({
+            inboxId: message.inboxId,
+            messageId: message.messageId,
+            eventId: message.eventId ?? null,
+            agentmailThreadId: message.threadId ?? null,
+            nanoThreadId,
+            messagingGroupId: route.messagingGroupId,
+            senderEmail,
+            subject: message.subject ?? '',
+            receivedAt: message.timestamp ?? message.receivedAt ?? message.createdAt ?? blockedAt,
+            blockedAt,
+            reason: authEvaluation.reason,
+          });
+          log.warn('AgentMail message blocked by sender authentication policy', {
+            inboxId: message.inboxId,
+            messageId: message.messageId,
+            senderEmail,
+            source,
+            authservId: authEvaluation.authservId,
+            detail: authEvaluation.detail,
+          });
+          try {
+            await api.updateLabels(message.inboxId, message.messageId, {
+              add: ['nanoclaw:blocked-auth'],
+              remove: ['unread'],
+            });
+          } catch (err) {
+            log.warn('AgentMail label update failed after sender-auth block', {
+              inboxId: message.inboxId,
+              messageId: message.messageId,
+              err,
+            });
+          }
+          return;
+        }
+      }
     }
 
     const claimedAt = now();
@@ -268,6 +309,7 @@ export function createAgentMailAdapter(deps: AgentMailAdapterDeps = {}): Channel
         senderEmail: senderEmailForAgentMailMessage(routedMessage),
         subject: routedMessage.subject ?? '',
         receivedAt: routedMessage.timestamp ?? routedMessage.receivedAt ?? routedMessage.createdAt ?? claimedAt,
+        routeReason,
       });
 
       const routeInboundToNanoClaw = setup?.onInboundStrict ?? setup?.onInbound;
@@ -280,6 +322,16 @@ export function createAgentMailAdapter(deps: AgentMailAdapterDeps = {}): Channel
       });
 
       markAgentMailMessageRouted(message.inboxId, message.messageId, now());
+      if (routeReason) {
+        log.info('AgentMail routed message via reply-context exception', {
+          inboxId: message.inboxId,
+          messageId: message.messageId,
+          threadId: message.threadId,
+          senderEmail,
+          source,
+          routeReason,
+        });
+      }
     } catch (err) {
       if (routedMessage) {
         await cleanupInboundAttachmentSources(JSON.stringify({ attachments: routedMessage.attachments })).catch(
