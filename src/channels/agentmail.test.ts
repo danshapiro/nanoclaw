@@ -871,6 +871,7 @@ describe('AgentMail adapter', () => {
         env: { ...BASE_AGENTMAIL_ENV, AGENTMAIL_SENDER_GREENLIST: DAN_AUTH_POLICY_ENV },
         now: () => '2026-06-12T00:00:00.000Z',
       })!;
+      const warnSpy = vi.spyOn(log, 'warn');
 
       await adapter.setup(setupCollector(inbound));
       vi.mocked(fake.getThread).mockImplementation(async () => {
@@ -884,12 +885,36 @@ describe('AgentMail adapter', () => {
         .prepare(`SELECT status FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
         .get('yente@agentmail.to', 'm-deferred-reply');
       expect(deferredRow).toBeUndefined();
+      expect(
+        warnSpy.mock.calls.filter(([message]) => message === 'AgentMail reply-context provider fallback failed'),
+      ).toHaveLength(1);
 
-      markAgentMailMessageSuppressed({
-        ...OUTBOUND_SEED,
-        agentmailThreadId: 'thread-deferred',
-        nanoThreadId: 'agentmail:yente:thread-deferred',
-      });
+      vi.mocked(fake.listMessages).mockImplementation(async (inboxId: string) => ({
+        messages:
+          inboxId === 'yente@agentmail.to'
+            ? ([
+                {
+                  inboxId,
+                  messageId: 'm-deferred-reply',
+                  threadId: 'thread-deferred',
+                  from_: 'reservations@toyoeatery.com',
+                  subject: 'Re: Reservation inquiry',
+                  text: 'We have a table at 7pm.',
+                },
+              ] as never)
+            : [],
+      }));
+      vi.mocked(fake.getMessage).mockImplementation(
+        async (inboxId: string, messageId: string) =>
+          ({
+            inboxId,
+            messageId,
+            threadId: 'thread-deferred',
+            from_: 'reservations@toyoeatery.com',
+            subject: 'Re: Reservation inquiry',
+            text: 'We have a table at 7pm.',
+          }) as never,
+      );
       vi.mocked(fake.getThread).mockImplementation(async () => ({
         messages: [
           {
@@ -903,10 +928,15 @@ describe('AgentMail adapter', () => {
           },
         ] as never,
       }));
-      socket.emit('message', vendorReply('thread-deferred', 'm-deferred-reply'));
+      socket.emit('message', {
+        type: 'subscribed',
+        inboxIds: ['yente@agentmail.to', 'yente-qa@agentmail.to', 'yente-aidy@agentmail.to'],
+      });
       await new Promise((resolve) => setImmediate(resolve));
 
       expect(inbound).toHaveLength(1);
+      expect(fake.getThread).toHaveBeenCalledTimes(2);
+      expect(fake.getThread).toHaveBeenLastCalledWith('yente@agentmail.to', 'thread-deferred');
       const row = getDb()
         .prepare(`SELECT status, route_reason FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
         .get('yente@agentmail.to', 'm-deferred-reply') as { status: string; route_reason: string | null };
