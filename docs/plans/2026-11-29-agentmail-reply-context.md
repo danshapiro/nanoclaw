@@ -459,6 +459,7 @@ git commit -m "Parse the agentmail reply-context exception kill switch"
 - Modify: `src/channels/agentmail-api.ts:44-54` (add `getThread` to the `AgentMailApi` interface) and the SDK implementation object in the same file (add a `getThread` method wrapping `client.inboxes.threads.get`)
 - Modify: `src/channels/agentmail.ts:148-231` (gate restructure), `src/channels/agentmail.ts:70-71` (adapter config), `src/channels/agentmail.ts:255-302` (pass `routeReason` to `recordAgentMailMessageRoute`; emit the post-routing exception log)
 - Test: `src/channels/agentmail.test.ts` (new `describe` block; extend imports with `markAgentMailMessageSuppressed` from `./agentmail-state.js`; add a `getThread` stub to `fakeApi`)
+- Test: `src/channels/agentmail-api.test.ts` (extend the hoisted SDK-client mock with a threads endpoint; one new API-boundary test for `getThread`)
 
 **Interfaces:**
 - Consumes: `hasAgentMailOutboundInThread` (Task 2), `agentMailReplyContextExceptionDisabledFromEnv` (Task 3), `recordAgentMailMessageRoute`'s new `routeReason` (Task 1), `senderEmailForAgentMailMessage` from `agentmail-config.ts`.
@@ -893,11 +894,60 @@ Extend the import in `src/channels/agentmail.test.ts` with `markAgentMailMessage
   });
 ```
 
+Also extend `src/channels/agentmail-api.test.ts` so the new boundary is exercised at the API level, not only through the adapter fake. Replace the existing hoisted state and mocked client (lines 6-15 of that file) with:
+
+```ts
+const agentMailTestState = vi.hoisted(() => ({ getAttachment: vi.fn(), getThread: vi.fn() }));
+vi.mock('agentmail', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('agentmail')>();
+  return {
+    ...actual,
+    AgentMailClient: class {
+      inboxes = {
+        messages: { getAttachment: agentMailTestState.getAttachment },
+        threads: { get: agentMailTestState.getThread },
+      };
+    },
+  };
+});
+```
+
+And append one test to the API test suite:
+
+```ts
+  it('normalizes provider thread messages for the reply-context fallback', async () => {
+    agentMailTestState.getThread.mockResolvedValueOnce({
+      thread_id: 'thread-1',
+      messages: [
+        {
+          inbox_id: 'yente@agentmail.to',
+          message_id: 'm-out-1',
+          thread_id: 'thread-1',
+          from_: 'yente@agentmail.to',
+          labels: ['sent', 'nanoclaw:outbound'],
+        },
+      ],
+    });
+    const api = createAgentMailApi({ mode: 'api-key', apiKey: 'test-key' });
+    const thread = await api.getThread('yente@agentmail.to', 'thread-1');
+    expect(agentMailTestState.getThread).toHaveBeenCalledWith('yente@agentmail.to', 'thread-1');
+    expect(thread.messages).toHaveLength(1);
+    expect(thread.messages[0]).toMatchObject({
+      inboxId: 'yente@agentmail.to',
+      messageId: 'm-out-1',
+      threadId: 'thread-1',
+      labels: ['sent', 'nanoclaw:outbound'],
+    });
+  });
+```
+
+(The mocked-client shape must match whatever the file's existing `createAgentMailApi` construction uses; if existing tests construct the api with a `fetchImpl` override for the attachment path, copy that construction style here. The assertion that matters: the raw snake_case provider thread becomes `AgentMailMessageLike`-shaped messages, because the gate reads `from_`/`labels` through that normalization.)
+
 - [ ] **Step 2: Run the test and verify the intended failure**
 
-Run: `pnpm exec vitest run src/channels/agentmail.test.ts`
+Run: `pnpm exec vitest run src/channels/agentmail.test.ts src/channels/agentmail-api.test.ts`
 
-Expected: FAIL — the intended-red tests fail because the reply is blocked today: test 1 (`routes a non-greenlisted reply...`), test 4 (`routes a greenlisted sender failing its auth policy...`), test 7 (`routes a reply that catch-up processes...`), `falls back to the provider thread when no local outbound row exists yet` (blocked, and `getThread` is never called), and `blocks, with a warning, when the provider fallback fetch fails` (fails at the missing `'AgentMail reply-context provider fallback failed'` warning). The remaining tests PASS before implementation and are guard-rails proving existing behavior that must stay green — never "fix" one to make it fail: test 2 (kill switch), test 3 (cold thread), test 5 (auto-submitted suppression), test 6 (forged header-only marker), `blocks the provider fallback when the thread has no labeled outbound message`, and `never treats an unlabelled self-addressed thread message as outbound provenance`.
+Expected: FAIL — the intended-red tests fail because the reply is blocked today: test 1 (`routes a non-greenlisted reply...`), test 4 (`routes a greenlisted sender failing its auth policy...`), test 7 (`routes a reply that catch-up processes...`), `falls back to the provider thread when no local outbound row exists yet` (blocked, and `getThread` is never called), and `blocks, with a warning, when the provider fallback fetch fails` (fails at the missing `'AgentMail reply-context provider fallback failed'` warning). In `agentmail-api.test.ts`, the new `getThread` test fails because `createAgentMailApi` does not yet expose the method (type/property failure). The remaining tests PASS before implementation and are guard-rails proving existing behavior that must stay green — never "fix" one to make it fail: test 2 (kill switch), test 3 (cold thread), test 5 (auto-submitted suppression), test 6 (forged header-only marker), `blocks the provider fallback when the thread has no labeled outbound message`, and `never treats an unlabelled self-addressed thread message as outbound provenance`.
 
 - [ ] **Step 3: Add the minimal production implementation**
 
@@ -1089,9 +1139,9 @@ And immediately after the existing `markAgentMailMessageRouted(message.inboxId, 
 
 - [ ] **Step 4: Run the focused test**
 
-Run: `pnpm exec vitest run src/channels/agentmail.test.ts`
+Run: `pnpm exec vitest run src/channels/agentmail.test.ts src/channels/agentmail-api.test.ts`
 
-Expected: PASS (all 24+7 tests)
+Expected: PASS (all 24 pre-existing plus the 11 new adapter tests, and the new `getThread` API test)
 
 - [ ] **Step 5: Refactor while green**
 
@@ -1108,7 +1158,7 @@ Expected: PASS
 - [ ] **Step 7: Commit the task**
 
 ```bash
-git add src/channels/agentmail.ts src/channels/agentmail.test.ts
+git add src/channels/agentmail.ts src/channels/agentmail-api.ts src/channels/agentmail.test.ts src/channels/agentmail-api.test.ts
 git commit -m "Route agentmail replies from Yente-initiated threads past the sender gate"
 ```
 
