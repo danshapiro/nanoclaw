@@ -25,7 +25,7 @@ const SUPPRESSED_INPUT = {
   agentmailThreadId: 'am-thread-s',
   nanoThreadId: 'agentmail:yente:am-thread-s',
   messagingGroupId: 'mg-agentmail-yente',
-  senderEmail: 'yente-aidy@agentmail.to',
+  senderEmail: 'yente@agentmail.to',
   subject: 'Re: Hello',
   receivedAt: '2026-06-12T00:00:00.000Z',
   suppressedAt: '2026-06-12T00:00:01.000Z',
@@ -248,6 +248,15 @@ describe('AgentMail state helpers', () => {
     markAgentMailMessageSuppressed(SUPPRESSED_INPUT);
     expect(hasAgentMailOutboundInThread('yente-qa@agentmail.to', 'am-thread-s')).toBe(false);
     expect(hasAgentMailOutboundInThread('yente@agentmail.to', 'am-thread-other')).toBe(false);
+  });
+
+  it('rejects labeled rows sent from an address other than the inbox', () => {
+    markAgentMailMessageSuppressed({
+      ...SUPPRESSED_INPUT,
+      messageId: 'm-mislabel',
+      senderEmail: 'mischief@example.com',
+    });
+    expect(hasAgentMailOutboundInThread('yente@agentmail.to', 'am-thread-s')).toBe(false);
   });
 
   it('rejects routed and blocked rows carrying the outbound label reason as outbound provenance', () => {

@@ -239,11 +239,12 @@ export function hasAgentMailOutboundInThread(inboxId: string, agentmailThreadId:
     getDb()
       .prepare(
         `SELECT 1 FROM agentmail_message_routes
-          WHERE inbox_id = ? AND agentmail_thread_id = ? AND status = 'suppressed'
-            AND last_error IN ('label:nanoclaw:outbound', 'label:sent')
-          LIMIT 1`,
+           WHERE inbox_id = ? AND agentmail_thread_id = ? AND status = 'suppressed'
+             AND last_error IN ('label:nanoclaw:outbound', 'label:sent')
+             AND sender_email = ?
+           LIMIT 1`,
       )
-      .get(inboxId, agentmailThreadId) != null
+      .get(inboxId, agentmailThreadId, inboxId) != null
   );
 }
 
