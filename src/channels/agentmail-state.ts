@@ -158,20 +158,21 @@ export function markAgentMailMessageSuppressed(
     .run(input);
 }
 
-export function recordAgentMailMessageRoute(input: AgentMailMessageRouteInput): void {
+export function recordAgentMailMessageRoute(input: AgentMailMessageRouteInput & { routeReason?: string | null }): void {
   getDb()
     .prepare(
       `UPDATE agentmail_message_routes
-          SET event_id = @eventId,
-              agentmail_thread_id = @agentmailThreadId,
-              nano_thread_id = @nanoThreadId,
-              messaging_group_id = @messagingGroupId,
-              sender_email = @senderEmail,
-              subject = @subject,
-              received_at = @receivedAt
-        WHERE inbox_id = @inboxId AND message_id = @messageId`,
+           SET event_id = @eventId,
+               agentmail_thread_id = @agentmailThreadId,
+               nano_thread_id = @nanoThreadId,
+               messaging_group_id = @messagingGroupId,
+               sender_email = @senderEmail,
+               subject = @subject,
+               received_at = @receivedAt,
+               route_reason = @routeReason
+         WHERE inbox_id = @inboxId AND message_id = @messageId`,
     )
-    .run(input);
+    .run({ ...input, routeReason: input.routeReason ?? null });
 }
 
 export function markAgentMailMessageRouted(inboxId: string, messageId: string, routedAt: string): void {

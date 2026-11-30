@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { createAgentGroup } from '../db/agent-groups.js';
-import { closeDb, initTestDb } from '../db/connection.js';
+import { closeDb, getDb, initTestDb } from '../db/connection.js';
 import { runMigrations } from '../db/migrations/index.js';
 import { getMessagingGroupAgents, getMessagingGroupByPlatform } from '../db/messaging-groups.js';
 import { defaultAgentMailRouteFile, resolveAgentMailRoutes } from './agentmail-config.js';
@@ -146,5 +146,42 @@ describe('AgentMail state helpers', () => {
       expect(agents[0]?.engage_pattern).toBe('.');
       expect(agents[0]?.session_mode).toBe('per-thread');
     }
+  });
+
+  it('records the reply-context route reason and clears it when a later call omits it', () => {
+    claimAgentMailMessage('yente@agentmail.to', 'm-reason', '2026-06-12T00:00:00.000Z', '2026-06-12T00:05:00.000Z');
+    recordAgentMailMessageRoute({
+      inboxId: 'yente@agentmail.to',
+      messageId: 'm-reason',
+      eventId: null,
+      agentmailThreadId: 'am-thread-r',
+      nanoThreadId: 'agentmail:yente:am-thread-r',
+      messagingGroupId: 'mg-agentmail-yente',
+      senderEmail: 'vendor@example.com',
+      subject: 'Re: Reservation',
+      receivedAt: '2026-06-12T00:00:00.000Z',
+      routeReason: 'reply_context_exception',
+    });
+    const read = () =>
+      getDb()
+        .prepare(`SELECT route_reason FROM agentmail_message_routes WHERE inbox_id = ? AND message_id = ?`)
+        .get('yente@agentmail.to', 'm-reason') as { route_reason: string | null };
+    expect(read().route_reason).toBe('reply_context_exception');
+
+    // A later routing attempt (e.g. a retry after a failed first pass) that does
+    // not pass a routeReason must overwrite the stale value, so the column
+    // always states why the successful attempt was allowed.
+    recordAgentMailMessageRoute({
+      inboxId: 'yente@agentmail.to',
+      messageId: 'm-reason',
+      eventId: null,
+      agentmailThreadId: 'am-thread-r',
+      nanoThreadId: 'agentmail:yente:am-thread-r',
+      messagingGroupId: 'mg-agentmail-yente',
+      senderEmail: 'vendor@example.com',
+      subject: 'Re: Reservation',
+      receivedAt: '2026-06-12T00:00:00.000Z',
+    });
+    expect(read().route_reason).toBeNull();
   });
 });
