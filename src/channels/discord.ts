@@ -12,6 +12,7 @@ import { log } from '../log.js';
 import { createChatSdkBridge, type ReplyContext } from './chat-sdk-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
 import { resolveDiscordStartupConfig } from './discord-commands.js';
+import { installDiscordTextPostRetry } from './discord-text-post-retry.js';
 import { startupRetryConfigFromEnv } from './startup-retry.js';
 import {
   advanceDiscordChannelCursor,
@@ -588,6 +589,7 @@ export function wrapYenteDiscordChannelIds(
   const nowIso = options.now ?? ((): string => new Date().toISOString());
   const wasMessageHandled = options.wasMessageHandled;
   const inFlightMessages = new Set<string>();
+  installDiscordTextPostRetry(adapter);
   // Replace the vendored adapter's single-shot Gateway event forwarder with
   // the bounded-retry version. The adapter awaits forwardGatewayEvent per
   // event, so sequencing is unchanged — a retry only delays that one event.
