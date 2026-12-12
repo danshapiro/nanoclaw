@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { setImmediate } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -11,7 +12,7 @@ import {
   runMigrations,
 } from '../../db/index.js';
 import { updateSession } from '../../db/sessions.js';
-import { withRuntimeLock } from '../../db/runtime-locks.js';
+import { acquireRuntimeLock, releaseRuntimeLock, withRuntimeLock } from '../../db/runtime-locks.js';
 import { clearDeliveryAdapterForTest } from '../../delivery.js';
 import {
   initSessionFolder,
@@ -44,12 +45,83 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   clearDeliveryAdapterForTest();
   closeDb();
   fs.rmSync(TEST_DIR, { recursive: true, force: true });
 });
 
 describe('repairSchedulerProjections', () => {
+  it('defers a busy mutator without an incident and projects the task exactly once on later sweeps', async () => {
+    const { session } = resolveSession('ag-yente', 'mg-discord', 'thread-1', 'per-thread');
+    await seedCentralTask('task-busy', session.id);
+
+    await repairWhileContended();
+
+    expect(incidentKeys()).toEqual([]);
+    expect(projectedRows(session.id)).toEqual([]);
+    expect(getScheduledTask('ag-yente', 'task-busy')).toMatchObject({
+      status: 'pending',
+      projected_session_id: null,
+      projected_message_id: null,
+    });
+
+    await repairSchedulerProjections();
+    await repairSchedulerProjections();
+
+    expect(projectedRows(session.id)).toEqual([{ id: 'task-task-busy-g1', series_id: 'task-busy', status: 'pending' }]);
+    expect(getScheduledTask('ag-yente', 'task-busy')).toMatchObject({
+      projected_session_id: session.id,
+      projected_message_id: 'task-task-busy-g1',
+    });
+    expect(incidentKeys()).toEqual([]);
+  });
+
+  it('lets the current lock owner finish before attempting another active session', async () => {
+    const { session: first } = resolveSession('ag-yente', 'mg-discord', 'thread-1', 'per-thread');
+    const { session: second } = resolveSession('ag-yente', 'mg-discord', 'thread-2', 'per-thread');
+    await seedCentralTask('task-a', first.id, 'thread-1');
+    await seedCentralTask('task-b', second.id, 'thread-2');
+
+    await repairWhileContended();
+
+    expect([...projectedRows(first.id), ...projectedRows(second.id)]).toHaveLength(1);
+    await repairSchedulerProjections();
+    expect(projectedRows(first.id)).toMatchObject([{ series_id: 'task-a' }]);
+    expect(projectedRows(second.id)).toMatchObject([{ series_id: 'task-b' }]);
+    expect(incidentKeys()).toEqual([]);
+  });
+
+  it('reports a real projection write failure and leaves its incident intact through contention and recovery', async () => {
+    const { session } = resolveSession('ag-yente', 'mg-discord', 'thread-1', 'per-thread');
+    await seedCentralTask('task-blocked', session.id);
+    const inDb = openInboundDb('ag-yente', session.id);
+    try {
+      inDb.exec(`CREATE TRIGGER reject_projection BEFORE INSERT ON messages_in
+                 BEGIN SELECT RAISE(ABORT, 'projection write rejected'); END`);
+      await repairSchedulerProjections();
+      expect(incidentKeys()).toEqual([`repair:${session.id}`]);
+      expect(incidentDetails()).toMatchObject({ err: 'projection write rejected' });
+      expect(projectedRows(session.id)).toEqual([]);
+      inDb.exec('DROP TRIGGER reject_projection');
+    } finally {
+      inDb.close();
+    }
+
+    getDb()
+      .prepare("UPDATE scheduler_incidents SET status = 'reported' WHERE dedupe_key = ?")
+      .run(`repair:${session.id}`);
+    const incidents = getDb().prepare('SELECT * FROM scheduler_incidents');
+    const original = incidents.all();
+    const stderr = vi.spyOn(process.stderr, 'write');
+    await repairWhileContended();
+    await repairSchedulerProjections();
+
+    expect(stderr.mock.calls.map(([line]) => String(line)).join('')).not.toMatch(/ERROR|scheduler_incident_deduped/);
+    expect(incidents.all()).toEqual(original);
+    expect(projectedRows(session.id)).toHaveLength(1);
+  });
+
   it('projects central live tasks into the active session', async () => {
     const { session } = resolveSession('ag-yente', 'mg-discord', 'thread-1', 'per-thread');
     await seedCentralTask('task-live', session.id);
@@ -204,14 +276,20 @@ function seedRoute(sessionMode: SessionMode = 'per-thread'): void {
   });
 }
 
-async function seedCentralTask(seriesId: string, sessionId: string): Promise<void> {
+async function repairWhileContended(): Promise<void> {
+  const blocker = acquireRuntimeLock('scheduler-mutator', 120_000);
+  const released = setImmediate().then(() => releaseRuntimeLock(blocker));
+  await Promise.all([repairSchedulerProjections(), released]);
+}
+
+async function seedCentralTask(seriesId: string, sessionId: string, threadId = 'thread-1'): Promise<void> {
   await withRuntimeLock('scheduler-mutator', 120_000, (owner) => {
     createOrReplaceScheduledTask(
       {
         seriesId,
         agentGroupId: 'ag-yente',
         messagingGroupId: 'mg-discord',
-        threadId: 'thread-1',
+        threadId,
         platformId: 'channel',
         channelType: 'discord',
         isGroup: 1,

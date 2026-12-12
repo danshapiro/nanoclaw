@@ -1,16 +1,20 @@
 import type Database from 'better-sqlite3';
 import fs from 'fs';
+import { setImmediate } from 'node:timers/promises';
 
 import { getDb } from '../../db/connection.js';
 import { getActiveSessions } from '../../db/sessions.js';
-import { withRuntimeLock } from '../../db/runtime-locks.js';
+import { RuntimeLockHeldError, withRuntimeLock } from '../../db/runtime-locks.js';
 import { log } from '../../log.js';
 import { inboundDbPath, openInboundDb } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { reportSchedulerIncident } from '../../yente/scheduler-alerts.js';
 import { reportUnsafeLegacyArchivedTask } from './legacy-import.js';
 import { getScheduledTask, tombstoneLegacyArchivedTask } from './ledger.js';
+import { logSchedulerEvent } from './log.js';
 import { ensureSessionSchedulerProjections, resolveProjectionContext } from './sync.js';
+
+const MUTATOR_LOCK = 'scheduler-mutator';
 
 interface LegacyTaskRow {
   id: string;
@@ -40,10 +44,17 @@ async function repairActiveSessionProjections(session: Session): Promise<void> {
       return;
     }
     inDb = openInboundDb(session.agent_group_id, session.id);
-    await withRuntimeLock('scheduler-mutator', 120_000, async (owner) => {
+    await withRuntimeLock(MUTATOR_LOCK, 120_000, (owner) => {
       ensureSessionSchedulerProjections(inDb!, session, resolveProjectionContext(session), owner);
     });
   } catch (err) {
+    if (err instanceof RuntimeLockHeldError && err.lockName === MUTATOR_LOCK) {
+      // The next repair pass reads all active sessions again. Reporting an
+      // incident here would wait for the very lock that just deferred us.
+      logSchedulerEvent('info', 'scheduler_projection_deferred', { sessionId: session.id, lock: err.lockName });
+      // Give the owner a turn before the loop tries the next session.
+      return setImmediate();
+    }
     log.error('Scheduler projection repair failed for session', { sessionId: session.id, err });
     await reportSchedulerIncident({
       dedupeKey: `repair:${session.id}`,
@@ -101,7 +112,7 @@ async function reportUnsafeArchivedSchedulerRows(): Promise<void> {
         // to provably terminal sessions; transient states (e.g. 'resetting')
         // stay report-only.
         if (session.status === 'archived') {
-          await withRuntimeLock('scheduler-mutator', 120_000, (owner) => {
+          await withRuntimeLock(MUTATOR_LOCK, 120_000, (owner) => {
             tombstoneLegacyArchivedTask(
               {
                 seriesId: row.series_id,

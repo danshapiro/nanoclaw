@@ -37,8 +37,8 @@ const locks = new Map<string, RuntimeLockEntry>();
  * and scheduling/actions.ts detect contention by substring match on it.
  */
 export class RuntimeLockHeldError extends Error {
-  constructor(name: string) {
-    super(`Runtime lock "${name}" is already held by an unexpired owner`);
+  constructor(readonly lockName: string) {
+    super(`Runtime lock "${lockName}" is already held by an unexpired owner`);
     this.name = 'RuntimeLockHeldError';
   }
 }
