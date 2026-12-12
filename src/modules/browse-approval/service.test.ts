@@ -173,14 +173,28 @@ describe('Browse host approval', () => {
     expect(f.records.at(-1)).toMatchObject({ status: 'expired' });
     await f.service.shutdown();
   });
-  it('expires an unanswered request and startup resets previously issued permits', async () => {
+  it('accepts approval just before the three-hour reply deadline', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    await f.service.request(session, request, f.requester);
+    await vi.advanceTimersByTimeAsync(3 * 60 * 60 * 1000 - 1);
+    expect(f.records.at(-1)?.status).toBe('pending');
+    expect(f.broker.grant).not.toHaveBeenCalled();
+    expect(f.service.canRespond(f.response())).toBe(true);
+    expect(await f.service.respond(f.response())).toBe(true);
+    expect(f.records.at(-1)?.status).toBe('approved');
+    await f.service.shutdown();
+  });
+  it('expires an unanswered request at three hours and startup resets previously issued permits', async () => {
     vi.useFakeTimers();
     const f = fixture();
     await f.service.initialize();
     expect(f.broker.reset).toHaveBeenCalledTimes(1);
     await f.service.request(session, request, f.requester);
     const click = f.response();
-    await vi.advanceTimersByTimeAsync(600001);
+    await vi.advanceTimersByTimeAsync(3 * 60 * 60 * 1000 - 1);
+    expect(f.records.at(-1)?.status).toBe('pending');
+    await vi.advanceTimersByTimeAsync(1);
     expect(f.records.at(-1)?.status).toBe('expired');
     expect(await f.service.respond(click)).toBe('rejected');
     expect(f.broker.grant).not.toHaveBeenCalled();
@@ -205,7 +219,9 @@ it('checks the pending deadline even when the event-loop timer has not run', asy
   f.deps.now = () => now;
   await f.service.request(session, request, f.requester);
   const click = f.response();
-  now += 600001;
+  now += 3 * 60 * 60 * 1000 - 1;
+  expect(f.service.canRespond(click)).toBe(true);
+  now += 1;
   expect(f.service.canRespond(click)).toBe(false);
   expect(await f.service.respond(click)).toBe('rejected');
   expect(f.broker.grant).not.toHaveBeenCalled();

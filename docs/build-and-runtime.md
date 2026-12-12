@@ -47,7 +47,7 @@ host-stamped input and route; the host resolves the actual human from its
 inbound DB and posts Allow session / Cancel in that Discord conversation.
 Only a matching Discord component receipt for that human, channel and card can
 grant access. Stop and native-session closure revoke it; pending requests expire
-after ten minutes. The broker independently enforces ten-minute idle expiry and
+after three hours. The broker independently enforces ten-minute idle expiry and
 a one-hour maximum. Container sleep does not close an active conversation.
 
 The host controls Browse through Unix HTTP at
@@ -140,7 +140,7 @@ in the existing read-only `/workspace/.host-correlation` mount. The editable
 Browse helper reads it and sends it to the broker without printing it. No new
 agent environment or image-installed command is required.
 
-Pending approvals expire after ten minutes. Active grants end through Stop,
+Pending approvals expire after three hours. Active grants end through Stop,
 task completion, native-session retirement, ten minutes idle or a one-hour
 maximum. Failed revocation removes the helper token, reports uncertainty and
 retains retry controls. Startup invalidates retained access records before

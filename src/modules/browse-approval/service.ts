@@ -75,6 +75,7 @@ interface State {
   card?: { channelType: string; platformId: string; threadId: string | null; messageId: string };
   timer?: NodeJS.Timeout;
 }
+const pendingApprovalTimeoutMs = 3 * 60 * 60 * 1000;
 const options = (active: boolean): NormalizedOption[] =>
   active
     ? [{ label: 'Stop', selectedLabel: 'Stopping browser access…', value: 'stop' }]
@@ -308,7 +309,7 @@ export class BrowseApprovalService {
       requester,
       questionId: `browse-${randomUUID().replaceAll('-', '')}`,
       status: 'pending',
-      pendingDeadline: this.deps.now() + 600000,
+      pendingDeadline: this.deps.now() + pendingApprovalTimeoutMs,
     };
     this.states.set(session.id, state);
     this.record(state, 'pending');
@@ -321,7 +322,7 @@ export class BrowseApprovalService {
         options(false),
         requester,
       );
-      this.arm(state, 600000);
+      this.arm(state, state.pendingDeadline - this.deps.now());
     } catch (error) {
       await this.finish(state, 'cancelled');
       throw error;
