@@ -1,9 +1,82 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import Database from 'better-sqlite3';
+import { createHash } from 'node:crypto';
+import { createDiscordAdapter } from '@chat-adapter/discord';
 import type { Adapter } from 'chat';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import type { DeliveryPartObserver, DeliveryPartPlan } from './adapter.js';
+import { wrapYenteDiscordChannelIds } from './discord.js';
+import { createDeliveryPartObserver } from '../delivery-parts.js';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 describe('per-part delivery observations', () => {
+  it('retains actual SDK receipts when a later text chunk exhausts its rate-limit retries', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockImplementationOnce(async (_url, args) => {
+        const body = JSON.parse(String(args?.body));
+        return new Response(JSON.stringify({ id: 'accepted-prefix', content: body.content }), { status: 200 });
+      })
+      .mockImplementation(
+        async () => new Response(JSON.stringify({ retry_after: 0.01, global: false }), { status: 429 }),
+      );
+    vi.stubGlobal('fetch', fetcher);
+    const adapter = wrapYenteDiscordChannelIds(
+      createDiscordAdapter({
+        botToken: 'fixture-not-a-real-token',
+        publicKey: 'f'.repeat(64),
+        applicationId: '1450000000000000003',
+      }),
+      'fixture',
+      new Set(),
+      { wasMessageHandled: () => false },
+    );
+    const bridge = createChatSdkBridge({
+      adapter,
+      supportsThreads: true,
+      maxTextLength: 6,
+      onInboundForwarded: () => {},
+    });
+    const db = new Database(':memory:');
+    try {
+      const content = { text: 'first\n\nsecond\n\nthird' };
+      const result = bridge.deliver(
+        '1580000000000000002',
+        'discord:1450000000000000003:1580000000000000002:1580000000000000001',
+        {
+          kind: 'chat',
+          content,
+          deliveryParts: createDeliveryPartObserver(db, 'outbound', JSON.stringify(content)),
+        },
+      );
+      const checked = expect(result).rejects.toThrow('Discord API error: 429');
+      await vi.advanceTimersByTimeAsync(5000);
+      await checked;
+      expect(fetcher.mock.calls.map(([, args]) => JSON.parse(String(args?.body)).content)).toEqual([
+        'first',
+        'second',
+        'second',
+        'second',
+      ]);
+      expect(
+        db.prepare('SELECT part_index,state,platform_message_id FROM delivery_parts ORDER BY part_index').all(),
+      ).toEqual([
+        { part_index: 0, state: 'accepted', platform_message_id: 'accepted-prefix' },
+        { part_index: 1, state: 'rejected', platform_message_id: null },
+        { part_index: 2, state: 'pending', platform_message_id: null },
+      ]);
+      expect(db.prepare('SELECT platform_content_sha256 FROM delivery_parts WHERE part_index=0').get()).toEqual({
+        platform_content_sha256: createHash('sha256').update('first').digest('hex'),
+      });
+    } finally {
+      db.close();
+    }
+  });
   it('records acceptance before posting another part and retains the failed and unattempted parts', async () => {
     const events: string[] = [];
     const plans: DeliveryPartPlan[][] = [];

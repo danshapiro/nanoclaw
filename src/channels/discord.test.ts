@@ -518,7 +518,9 @@ describe('forwardDiscordGatewayEventWithRetry', () => {
         requestDone = true;
         return accepted;
       });
-      await new Promise((resolve) => setTimeout(resolve, 30));
+      // The body may not finish within a fixed 30ms on a busy development
+      // host. Wait for the real request-end event before releasing its reply.
+      await vi.waitFor(() => expect(releaseResponse).toBeTypeOf('function'), { timeout: 10_000, interval: 10 });
       expect(received).toBe(true);
       expect(requestDone).toBe(false);
       expect(shortTimeoutFetch).not.toHaveBeenCalled();
@@ -526,6 +528,7 @@ describe('forwardDiscordGatewayEventWithRetry', () => {
       await expect(result).resolves.toBe(true);
     } finally {
       vi.unstubAllGlobals();
+      server.closeAllConnections();
       await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
     }
   });

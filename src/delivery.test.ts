@@ -419,6 +419,7 @@ describe('deliverSessionMessages — concurrent invocations', () => {
           'chat',
           expect.any(String),
           undefined,
+          expect.objectContaining({ planned: expect.any(Function), accepted: expect.any(Function) }),
         );
         for (const snapshot of afterStopSnapshots) applyDiscordTypingActivity(session.id, 'ag-1', snapshot);
         setTyping.mockClear();
