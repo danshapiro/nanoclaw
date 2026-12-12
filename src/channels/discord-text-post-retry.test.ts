@@ -193,6 +193,53 @@ describe('Discord text-POST rate limit at the pinned SDK transport boundary', ()
     expect(starts[3]).toEqual({ time: starts[0].time + 2200, channel: '/api/v10' + CHANNEL_PATH, files: false });
   });
 
+  it('spaces a burst of reactions per actual thread, including different messages and emoji', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const starts: { at: number; path: string }[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      expect(init.method).toBe('PUT');
+      starts.push({ at: performance.now(), path: new URL(url).pathname });
+      return new Response(null, { status: 204 });
+    });
+    const a = adapter();
+    const reactions = [
+      a.addReaction(THREAD, '100', '🎉'),
+      a.addReaction(THREAD, '100', '🔥'),
+      a.addReaction(THREAD, '101', '🚀'),
+      a.addReaction('discord:' + GUILD + ':' + PARENT + ':1580000000000000099', '102', '🔥'),
+    ];
+    await vi.advanceTimersByTimeAsync(1099);
+    expect(starts).toHaveLength(2);
+    expect(starts[1].path).toContain('1580000000000000099');
+    await vi.advanceTimersByTimeAsync(1101);
+    await Promise.all(reactions);
+    const sameThread = starts.filter(({ path }) => path.includes(CHANNEL));
+    expect(sameThread.map(({ at }) => at - sameThread[0].at)).toEqual([0, 1100, 2200]);
+    expect(sameThread.map(({ path }) => decodeURIComponent(path).split('/messages/')[1])).toEqual([
+      '100/reactions/🎉/@me',
+      '100/reactions/🔥/@me',
+      '101/reactions/🚀/@me',
+    ]);
+  });
+
+  it('respects a reaction cooldown without replaying the rejected reaction inside the adapter', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(discordLimit(2))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetcher);
+    const a = adapter();
+    await expect(a.addReaction(THREAD, '100', '🔥')).rejects.toThrow('429');
+    const next = a.addReaction(THREAD, '100', '🚀');
+    await vi.advanceTimersByTimeAsync(2049);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await next;
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(decodeURIComponent(fetcher.mock.calls[1][0])).toContain('/reactions/🚀/@me');
+  });
+
   it('honors exhausted success headers before the next create and does not consume the receipt', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     const fetcher = vi

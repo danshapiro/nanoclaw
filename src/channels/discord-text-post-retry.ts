@@ -4,10 +4,17 @@ const MAX_RETRIES = 2;
 const RETRY_WINDOW_MS = 5_000;
 const RATE_LIMIT_PREFIX = 'Discord API error: 429 ';
 const MESSAGE_CREATE_PATH = /^\/channels\/([0-9]+)\/messages$/;
+const REACTION_PATH = /^\/channels\/([0-9]+)\/messages\/[0-9]+\/reactions\/[^/]+\/@me$/;
 const installed = new WeakSet<object>();
 
 type DiscordFetch = (path: string, method: string, body?: unknown) => Promise<Response>;
 type FilePost = (channelId: string, threadId: string, payload: unknown, files: unknown[]) => Promise<unknown>;
+
+function pacedChannel(path: string, method: string): string | undefined {
+  if (method === 'POST') return MESSAGE_CREATE_PATH.exec(path)?.[1];
+  if (method === 'PUT') return REACTION_PATH.exec(path)?.[1];
+  return undefined;
+}
 
 function isPlainTextMessage(body: unknown): boolean {
   return (
@@ -69,9 +76,9 @@ function observeRejection(pacer: DiscordSendPacer, channelId: string, error: unk
 }
 
 /**
- * Pace ordinary creates at the pinned SDK transport seams. Only a rejected
- * plain-text POST can retry; accepted earlier parts, files and ambiguous
- * outcomes never replay. The SDK's private files method bypasses discordFetch:
+ * Pace message creates and reaction adds at the pinned SDK transport seams.
+ * Only a rejected plain-text POST can retry here. Reaction retries remain
+ * owned by delivery. The SDK's private files method bypasses discordFetch:
  * it shares conservative admission/cooldown gates but does not expose headers.
  */
 export function installDiscordTextPostRetry(adapter: object): void {
@@ -81,11 +88,11 @@ export function installDiscordTextPostRetry(adapter: object): void {
   const pacer = new DiscordSendPacer();
 
   transport.discordFetch = async function (path, method, body) {
-    const channelId = method === 'POST' ? MESSAGE_CREATE_PATH.exec(path)?.[1] : undefined;
+    const channelId = pacedChannel(path, method);
     if (!channelId) return original.call(this, path, method, body);
     let deadline = 0;
     let lastError: unknown;
-    const post = () =>
+    const send = () =>
       pacer.run(channelId, async () => {
         if (deadline && performance.now() >= deadline) throw lastError;
         if (!deadline) deadline = performance.now() + RETRY_WINDOW_MS;
@@ -98,11 +105,11 @@ export function installDiscordTextPostRetry(adapter: object): void {
           throw error;
         }
       });
-    if (!isPlainTextMessage(body)) return post();
+    if (method !== 'POST' || !isPlainTextMessage(body)) return send();
 
     for (let retries = 0; ; retries++) {
       try {
-        return await post();
+        return await send();
       } catch (error) {
         lastError = error;
         const limit = rejection(error);

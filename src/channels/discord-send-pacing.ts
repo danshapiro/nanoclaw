@@ -1,4 +1,4 @@
-/** Ordinary Discord message creates share channel and bot-wide admission gates. */
+/** Discord message creates and reaction adds share channel and bot-wide admission gates. */
 const CHANNEL_INTERVAL_MS = 1_100;
 const GLOBAL_INTERVAL_MS = 30;
 const CLOCK_MARGIN_MS = 50;
