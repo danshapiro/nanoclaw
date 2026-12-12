@@ -9,6 +9,7 @@
  */
 import Database from 'better-sqlite3';
 import fs from 'fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import path from 'path';
 
 import { getRunningSessions, getActiveSessions, createPendingQuestion, getSession } from './db/sessions.js';
@@ -121,23 +122,31 @@ const inflightDeliveries = new Map<string, Promise<number>>();
 const inflightOutboundDbs = new Map<string, Database.Database>();
 const typingReadFailures = new Set<string>();
 
-function readTypingActivity(session: Session, db: Database.Database): void {
+// Both reads can overlap a runner commit. Never wait synchronously for a
+// writer. The initial poll can retry the whole read and report a persistent
+// lock, while an in-flight refresh must leave the platform send alone.
+function readOutboundState(session: Session, db: Database.Database, mode: 'typing' | 'queue') {
   const timeout = db.pragma('busy_timeout', { simple: true }) as number;
   try {
     db.pragma('busy_timeout = 0');
-    const row = db.prepare("SELECT value FROM session_state WHERE key = 'discord_typing_activity'").get() as
-      | { value: string }
-      | undefined;
-    if (row) applyStoredDiscordTypingActivity(session.id, session.agent_group_id, row.value);
-    typingReadFailures.delete(session.id);
-  } catch (err) {
-    if (!typingReadFailures.has(session.id))
-      log.warn('Could not read Discord typing activity', { sessionId: session.id, err });
-    typingReadFailures.add(session.id);
+    try {
+      const row = db.prepare("SELECT value FROM session_state WHERE key = 'discord_typing_activity'").get() as
+        | { value: string }
+        | undefined;
+      if (row) applyStoredDiscordTypingActivity(session.id, session.agent_group_id, row.value);
+      typingReadFailures.delete(session.id);
+    } catch (err) {
+      if (mode === 'queue' && isSqliteBusyError(err)) throw err;
+      if (!typingReadFailures.has(session.id))
+        log.warn('Could not read Discord typing activity', { sessionId: session.id, err });
+      typingReadFailures.add(session.id);
+    }
+    return mode === 'queue' ? getDueOutboundMessages(db) : [];
   } finally {
     db.pragma(`busy_timeout = ${timeout}`);
   }
 }
+
 const deliveryContentionStreaks = new Map<string, number>();
 const DELIVERY_CONTENTION_ERROR_THRESHOLD = 3;
 const suppressedSessionOutbound = new Set<string>();
@@ -371,7 +380,7 @@ export async function deliverSessionMessages(session: Session): Promise<void> {
   // comment on inflightDeliveries above.
   if (inflightDeliveries.has(session.id)) {
     const db = inflightOutboundDbs.get(session.id);
-    if (db) readTypingActivity(session, db);
+    if (db) readOutboundState(session, db, 'typing');
     return;
   }
 
@@ -540,10 +549,16 @@ async function drainSession(session: Session, options: DrainSessionOptions = {})
 
   try {
     inflightOutboundDbs.set(session.id, outDb);
-    readTypingActivity(session, outDb);
     ensureDeliveryAttempts(inDb);
-    // Read all due messages from outbound.db (read-only)
-    const allDue = getDueOutboundMessages(outDb);
+    let allDue;
+    try {
+      allDue = readOutboundState(session, outDb, 'queue');
+    } catch (err) {
+      if (!isSqliteBusyError(err)) throw err;
+      await delay(25);
+      if (options.inactiveOnly && isSessionActive(session.id)) return 0;
+      allDue = readOutboundState(session, outDb, 'queue');
+    }
     if (allDue.length === 0) return 0;
 
     // Filter out already-delivered messages using inbound.db's delivered table
@@ -656,7 +671,7 @@ async function drainSession(session: Session, options: DrainSessionOptions = {})
             }
             // Cancellation may have landed after this poll's initial activity read.
             // Re-read the current value so a newer request is preserved as well.
-            if (Array.isArray(content.stopTypingFor)) readTypingActivity(session, outDb);
+            if (Array.isArray(content.stopTypingFor)) readOutboundState(session, outDb, 'typing');
           } catch {
             // Delivery already handles malformed content; this optional marker is best effort.
           }

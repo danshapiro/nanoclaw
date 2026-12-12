@@ -22,12 +22,12 @@ vi.mock('./container-runner.js', () => ({
   buildAgentGroupImage: vi.fn().mockResolvedValue(undefined),
 }));
 
+const TEST_DIR = vi.hoisted(() => `/tmp/nanoclaw-test-delivery-${crypto.randomUUID()}`);
+
 vi.mock('./config.js', async () => {
   const actual = await vi.importActual<typeof import('./config.js')>('./config.js');
-  return { ...actual, DATA_DIR: '/tmp/nanoclaw-test-delivery' };
+  return { ...actual, DATA_DIR: TEST_DIR };
 });
-
-const TEST_DIR = '/tmp/nanoclaw-test-delivery';
 
 import {
   initTestDb,
@@ -646,6 +646,34 @@ describe('deliverSessionMessages — concurrent invocations', () => {
     }
   });
 
+  it('reads a typing update committed just after a busy first read without blocking the writer', async () => {
+    seedAgentAndChannel();
+    const { session } = resolveSession('ag-1', 'mg-1', null, 'shared');
+    const db = new Database(outboundDbPath('ag-1', session.id));
+    const setTyping = vi.fn().mockResolvedValue(undefined);
+    setDeliveryAdapter({ deliver: vi.fn(), setTyping });
+    setTypingContainerOwner(session.id, 'current');
+    try {
+      db.exec('BEGIN EXCLUSIVE');
+      db.prepare('INSERT OR REPLACE INTO session_state (key, value, updated_at) VALUES (?, ?, ?)').run(
+        'discord_typing_activity',
+        JSON.stringify({
+          leaseId: 'current',
+          updatedAt: Date.now(),
+          destinations: [{ platformId: 'channel', threadId: 'thread' }],
+        }),
+        now(),
+      );
+      const poll = deliverSessionMessages(session);
+      db.exec('COMMIT');
+      await poll;
+      expect(setTyping).toHaveBeenCalledExactlyOnceWith('discord', 'channel', 'thread');
+    } finally {
+      db.close();
+      stopTypingRefresh(session.id);
+    }
+  }, 10000);
+
   it('observes the end of typing while a delivery is still waiting on its adapter', async () => {
     vi.useFakeTimers();
     seedAgentAndChannel();
@@ -801,7 +829,10 @@ describe('deliverSessionMessages — concurrent invocations', () => {
     lockDb.pragma('journal_mode = DELETE');
     lockDb.exec('BEGIN EXCLUSIVE');
     try {
+      const started = performance.now();
       await expect(deliverSessionMessages(session)).resolves.toBeUndefined();
+      // A writer must not stall all other sessions for SQLite's 5s timeout.
+      expect(performance.now() - started).toBeLessThan(1000);
       expect(delivered).toEqual([]);
     } finally {
       lockDb.exec('ROLLBACK');
