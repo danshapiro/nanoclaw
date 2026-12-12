@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { createDeliveryPartObserver } from '../src/delivery-parts.js';
 
 const script = path.resolve('scripts/reconcile-delivery.ts');
 let root: string, session: string, inbound: Database.Database, outbound: Database.Database;
@@ -42,6 +43,40 @@ function retained() {
   expect(inbound.prepare('SELECT * FROM delivered').all()).toEqual([]);
 }
 describe('operator progress-only retirement', () => {
+  it('shows the saved part IDs and refuses to requeue a partly accepted reply', () => {
+    const central = new Database(path.join(root, 'v2.db'));
+    central.exec(
+      "CREATE TABLE sessions(id TEXT,agent_group_id TEXT,status TEXT); INSERT INTO sessions VALUES('session','group','active')",
+    );
+    central.close();
+    const observer = createDeliveryPartObserver(inbound, 'message', 'original');
+    observer.planned(
+      [0, 1].map((index) => ({
+        index,
+        count: 2,
+        channelType: 'discord',
+        platformId: 'parent',
+        threadId: 'thread',
+        sourcePartSha256: 'part-' + index,
+        fileCount: 0,
+      })),
+    );
+    observer.sending(0);
+    observer.accepted(0, 'actual-prefix', 'actual-platform-hash');
+    observer.sending(1);
+    observer.failed(1, new Error('ambiguous'), false);
+    const before = inbound.prepare('SELECT * FROM delivery_parts').all();
+    const inspection = spawnSync(process.execPath, ['--import', 'tsx', script, path.join(session, 'inbound.db')], {
+      encoding: 'utf8',
+    });
+    expect(inspection.status, inspection.stderr).toBe(0);
+    expect(JSON.parse(inspection.stdout)[0].parts).toEqual(before);
+    const result = run('--confirmed-not-delivered');
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('accepted delivery parts exist');
+    retained();
+    expect(inbound.prepare('SELECT * FROM delivery_parts').all()).toEqual(before);
+  });
   it('records dropped, preserves original and never claims delivery', () => {
     const result = run();
     expect(result.status, result.stderr).toBe(0);

@@ -233,11 +233,47 @@ bounded retry path. It is one rejected operation, while a text/file delivery
 may have accepted an earlier part before a later request is rate limited.
 Ambiguous reaction transport failures still require reconciliation.
 
+Ordinary Discord message creates share a queue per actual destination channel,
+including thread channels. Text, cards and attachments start at least 1100ms
+apart on that channel. Different channels can proceed independently, with a
+30ms minimum between ordinary-create admissions across the adapter. Successful
+text/card responses with an exhausted rate-limit bucket defer the next send
+through `X-RateLimit-Reset-After`, plus a small clock margin. An explicit429
+body can extend the channel or global cooldown. The existing plain-text retry
+remains limited to two retries within five seconds of its first admitted
+request; queued time before that first request does not consume the window.
+Files and ambiguous failures are never automatically replayed.
+
+The pinned SDK does not expose attachment-response or failed-response headers.
+Files therefore use the conservative spacing and available429-body cooldowns.
+Edits, reactions, typing, thread creation and interaction responses keep their
+existing behavior; this is not a limiter for all Discord REST traffic. Idle
+channel state is pruned without discarding active work or future cooldowns.
+
+For queued Discord text/file replies, the host also writes `delivery_parts`
+inside the existing `inbound.db`. The plan includes every part before sending:
+its index/count, actual route, source/payload hashes and file count. Each part
+is marked `sending` before its adapter call, then its accepted platform ID and
+available platform-content hash are persisted before the next part can start.
+An explicit plain-text429 exhaustion records `rejected`; other failures remain
+`unknown`, and unattempted parts stay `pending`. A missing platform ID or failed
+receipt write stops the rest of the reply. Restart converts leftover `sending`
+parts to `unknown`, preserving all accepted IDs. This evidence does not enable
+automatic partial replay or retroactively describe older sends.
+
 For a session's host-owned `inbound.db`, inspect quarantined rows:
 
 ```bash
 pnpm exec tsx scripts/reconcile-delivery.ts /absolute/path/to/inbound.db
 ```
+
+When available, each incident includes its ordered `parts` evidence. Source-part
+hashes describe the normalized SDK input and attachments; the separate
+platform-content hash describes the returned Discord content. Message bodies
+are not duplicated into this ledger. Inspect the actual platform before making
+a delivery decision. The requeue command refuses any accepted part, and the
+runtime independently refuses to replay a plan with accepted parts. Recover
+only verified missing text, then record completion of the entire reply.
 
 After checking the destination and verifying the entire text and all files,
 record that it arrived, without resending:

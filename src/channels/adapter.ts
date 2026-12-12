@@ -114,11 +114,30 @@ export interface OutboundFile {
   data: Buffer;
 }
 
+/** Host-only progress hooks. These never come from an agent's message content. */
+export interface DeliveryPartPlan {
+  index: number;
+  count: number;
+  channelType: string;
+  platformId: string;
+  threadId: string;
+  sourcePartSha256: string;
+  fileCount: number;
+}
+
+export interface DeliveryPartObserver {
+  planned(parts: DeliveryPartPlan[]): void;
+  sending(index: number): void;
+  accepted(index: number, platformMessageId: string | undefined, platformContentSha256?: string): void;
+  failed(index: number, error: unknown, definitelyRejected: boolean): void;
+}
+
 /** Outbound message from host to adapter. */
 export interface OutboundMessage {
   kind: string;
   content: unknown; // parsed JSON from messages_out
   files?: OutboundFile[]; // file attachments from the session outbox
+  deliveryParts?: DeliveryPartObserver;
 }
 
 /** Discovered conversation info (from syncConversations). */

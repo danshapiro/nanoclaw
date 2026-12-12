@@ -42,6 +42,9 @@ import { DeliveryUnavailableError } from './delivery-errors.js';
 import { log } from './log.js';
 import { deliverToChannel } from './channel-delivery.js';
 import { createCliAdapter } from './channels/cli.js';
+import { createChatSdkBridge } from './channels/chat-sdk-bridge.js';
+import * as channelRegistry from './channels/channel-registry.js';
+import type { Adapter } from 'chat';
 import { resolveSession, openOutboundDbHealing, outboundDbPath, inboundDbPath } from './session-manager.js';
 import {
   deliverSessionMessages,
@@ -279,6 +282,76 @@ describe('CLI smoke capture', () => {
 });
 
 describe('deliverSessionMessages — concurrent invocations', () => {
+  it('durably preserves Discord part receipts through a real channel dispatch and refuses automatic partial replay', async () => {
+    seedAgentAndChannel();
+    createMessagingGroup({
+      id: 'mg-discord',
+      channel_type: 'discord',
+      platform_id: 'parent',
+      name: 'Discord fixture',
+      is_group: 1,
+      unknown_sender_policy: 'public',
+      created_at: now(),
+    });
+    createMessagingGroupAgent({
+      id: 'mga-discord',
+      messaging_group_id: 'mg-discord',
+      agent_group_id: 'ag-1',
+      engage_mode: 'mention',
+      engage_pattern: null,
+      sender_scope: 'all',
+      ignored_message_policy: 'drop',
+      session_mode: 'shared',
+      priority: 0,
+      created_at: now(),
+    });
+    const { session } = resolveSession('ag-1', 'mg-discord', 'exact-thread', 'shared');
+    insertOutbound('ag-1', session.id, 'parts-message');
+    const out = new Database(outboundDbPath('ag-1', session.id));
+    out
+      .prepare(
+        "UPDATE messages_out SET platform_id='parent',channel_type='discord',thread_id='exact-thread',content=? WHERE id='parts-message'",
+      )
+      .run(JSON.stringify({ text: 'first\n\nsecond\n\nthird' }));
+    out.close();
+    const post = vi
+      .fn()
+      .mockResolvedValueOnce({ id: 'accepted-prefix', raw: { content: 'first' } })
+      .mockRejectedValueOnce(new TypeError('transport disconnected'));
+    const bridge = createChatSdkBridge({
+      adapter: { name: 'discord', postMessage: post } as unknown as Adapter,
+      supportsThreads: true,
+      maxTextLength: 6,
+      onInboundForwarded: () => {},
+    });
+    const registry = vi.spyOn(channelRegistry, 'getChannelAdapter').mockReturnValue(bridge);
+    try {
+      setDeliveryAdapter({ deliver: deliverToChannel });
+      await deliverSessionMessages(session);
+      await recoverInterruptedDeliveries();
+      await deliverSessionMessages(session);
+      expect(post).toHaveBeenCalledTimes(2);
+      const inbound = new Database(inboundDbPath('ag-1', session.id));
+      try {
+        expect(
+          inbound.prepare('SELECT part_index,state,platform_message_id FROM delivery_parts ORDER BY part_index').all(),
+        ).toEqual([
+          { part_index: 0, state: 'accepted', platform_message_id: 'accepted-prefix' },
+          { part_index: 1, state: 'unknown', platform_message_id: null },
+          { part_index: 2, state: 'pending', platform_message_id: null },
+        ]);
+        expect(
+          inbound.prepare("SELECT state FROM delivery_attempts WHERE message_out_id='parts-message'").get(),
+        ).toEqual({ state: 'unknown' });
+        expect(inbound.prepare('SELECT * FROM delivered').all()).toEqual([]);
+      } finally {
+        inbound.close();
+      }
+    } finally {
+      registry.mockRestore();
+    }
+  });
+
   it('stops the cancelled pending and pushed requests after the real runner acknowledgement', async () => {
     const bun = spawnSync('bun', ['--version']).status === 0 ? 'bun' : path.join(os.homedir(), '.bun/bin/bun');
     const root = path.join(process.cwd(), '.test-tmp');
@@ -403,7 +476,15 @@ describe('deliverSessionMessages — concurrent invocations', () => {
       startTypingRefresh(session.id, 'ag-1', 'discord', 'channel', 'one');
       startTypingRefresh(session.id, 'ag-1', 'discord', 'channel', 'two');
       await deliverSessionMessages(session);
-      expect(deliver).toHaveBeenCalledWith('discord', 'channel', 'one', 'chat', expect.any(String), undefined);
+      expect(deliver).toHaveBeenCalledWith(
+        'discord',
+        'channel',
+        'one',
+        'chat',
+        expect.any(String),
+        undefined,
+        expect.objectContaining({ planned: expect.any(Function), accepted: expect.any(Function) }),
+      );
       applyDiscordTypingActivity(session.id, 'ag-1', []);
       setTyping.mockClear();
       await vi.advanceTimersByTimeAsync(8000);

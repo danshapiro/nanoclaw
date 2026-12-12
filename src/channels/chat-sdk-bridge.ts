@@ -1,4 +1,4 @@
-import { DeliveryUnavailableError } from '../delivery-errors.js';
+import { DeliveryUnavailableError, extractHttpStatusFromError } from '../delivery-errors.js';
 /**
  * Chat SDK bridge — wraps a Chat SDK adapter + Chat instance
  * to conform to the NanoClaw ChannelAdapter interface.
@@ -6,6 +6,7 @@ import { DeliveryUnavailableError } from '../delivery-errors.js';
  * Used by Discord, Slack, and other Chat SDK-supported platforms.
  */
 import http from 'http';
+import { createHash } from 'node:crypto';
 
 import {
   Chat,
@@ -815,47 +816,65 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       // Normal message
       const rawText = (content.markdown as string) || (content.text as string);
       const text = rawText ? transformText(rawText) : rawText;
-      if (text) {
-        // Attach files if present (FileUpload format: { data, filename })
-        const fileUploads = message.files?.map((f: { data: Buffer; filename: string }) => ({
-          data: f.data,
-          filename: f.filename,
-        }));
-        // Split if over the adapter's max length. Files ride on the first
-        // chunk so the head of the reply still carries them.
-        const chunks =
-          config.maxTextLength && text.length > config.maxTextLength
-            ? splitForLimit(text, config.maxTextLength)
-            : [text];
-        if (chunks.length > 1) {
-          log.info('Outbound text split for adapter limit', {
-            adapter: adapter.name,
-            maxTextLength: config.maxTextLength,
-            textLength: text.length,
-            chunkCount: chunks.length,
-          });
-        }
-        let firstId: string | undefined;
-        for (let i = 0; i < chunks.length; i++) {
-          const chunk = chunks[i];
-          const attachFiles = i === 0 && fileUploads && fileUploads.length > 0;
-          const result = await adapter.postMessage(
-            tid,
-            attachFiles ? { markdown: chunk, files: fileUploads } : { markdown: chunk },
-          );
-          if (i === 0) firstId = result?.id;
-        }
-        return firstId;
-      } else if (message.files && message.files.length > 0) {
-        // Files only, no text
-        const fileUploads = message.files.map((f: { data: Buffer; filename: string }) => ({
-          data: f.data,
-          filename: f.filename,
-        }));
-        const result = await adapter.postMessage(tid, { markdown: '', files: fileUploads });
-        return result?.id;
+      const fileUploads = message.files?.map((f) => ({ data: f.data, filename: f.filename }));
+      if (!text && !fileUploads?.length) {
+        throw new DeliveryUnavailableError('Message has no deliverable text or files', false);
       }
-      throw new DeliveryUnavailableError('Message has no deliverable text or files', false);
+      const chunks =
+        text && config.maxTextLength && text.length > config.maxTextLength
+          ? splitForLimit(text, config.maxTextLength)
+          : [text || ''];
+      if (chunks.length > 1) {
+        log.info('Outbound text split for adapter limit', {
+          adapter: adapter.name,
+          maxTextLength: config.maxTextLength,
+          textLength: text.length,
+          chunkCount: chunks.length,
+        });
+      }
+      const filePlan = fileUploads?.map((file) => ({
+        filename: file.filename,
+        sha256: createHash('sha256').update(file.data).digest('hex'),
+      }));
+      const observer = message.deliveryParts;
+      observer?.planned(
+        chunks.map((chunk, index) => ({
+          index,
+          count: chunks.length,
+          channelType: adapter.name,
+          platformId,
+          threadId: tid,
+          fileCount: index === 0 ? (fileUploads?.length ?? 0) : 0,
+          sourcePartSha256: createHash('sha256')
+            .update(JSON.stringify({ markdown: chunk, files: index === 0 ? filePlan : undefined }))
+            .digest('hex'),
+        })),
+      );
+      let firstId: string | undefined;
+      for (let index = 0; index < chunks.length; index++) {
+        const attachFiles = index === 0 && fileUploads && fileUploads.length > 0;
+        observer?.sending(index);
+        let result;
+        try {
+          result = await adapter.postMessage(
+            tid,
+            attachFiles ? { markdown: chunks[index], files: fileUploads } : { markdown: chunks[index] },
+          );
+        } catch (error) {
+          observer?.failed(index, error, !attachFiles && extractHttpStatusFromError(error) === 429);
+          throw error;
+        }
+        const raw = result?.raw as { content?: unknown } | undefined;
+        // Persist acceptance before another part can be sent. A write failure
+        // aborts here with the sending guard intact; it never replays the part.
+        observer?.accepted(
+          index,
+          result?.id,
+          typeof raw?.content === 'string' ? createHash('sha256').update(raw.content).digest('hex') : undefined,
+        );
+        if (index === 0) firstId = result?.id;
+      }
+      return firstId;
     },
 
     async setTyping(platformId: string, threadId: string | null) {

@@ -16,8 +16,8 @@ function discordLimit(seconds: number): Response {
   });
 }
 
-function successful(id: string): Response {
-  return new Response(JSON.stringify({ id }), { status: 200 });
+function successful(id: string, headers?: Record<string, string>): Response {
+  return new Response(JSON.stringify({ id }), { status: 200, headers });
 }
 
 function adapter() {
@@ -64,8 +64,10 @@ describe('Discord text-POST rate limit at the pinned SDK transport boundary', ()
     const delivered = bridge.deliver(PARENT, THREAD, { kind: 'chat', content: { text: first + '\n\n' + second } });
     const checked = expect(delivered).resolves.toBe('accepted-first');
     await vi.advanceTimersByTimeAsync(0);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1100);
     expect(fetcher).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(299);
+    await vi.advanceTimersByTimeAsync(1099);
     expect(fetcher).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(1);
     await checked;
@@ -90,7 +92,7 @@ describe('Discord text-POST rate limit at the pinned SDK transport boundary', ()
     const result = expect(underlying(adapter())(CHANNEL_PATH, 'POST', PAYLOAD)).rejects.toThrow(
       'Discord API error: 429',
     );
-    await vi.advanceTimersByTimeAsync(100);
+    await vi.advanceTimersByTimeAsync(2200);
     await result;
     expect(fetcher).toHaveBeenCalledTimes(3);
   });
@@ -123,7 +125,7 @@ describe('Discord text-POST rate limit at the pinned SDK transport boundary', ()
       .mockRejectedValueOnce(ambiguous);
     vi.stubGlobal('fetch', fetcher);
     const result = expect(underlying(adapter())(CHANNEL_PATH, 'POST', PAYLOAD)).rejects.toBe(ambiguous);
-    await vi.advanceTimersByTimeAsync(100);
+    await vi.advanceTimersByTimeAsync(1100);
     await result;
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
@@ -153,5 +155,83 @@ describe('Discord text-POST rate limit at the pinned SDK transport boundary', ()
     vi.stubGlobal('fetch', fetcher);
     await expect(underlying(adapter())(path, method, body)).rejects.toThrow('Discord API error: 429');
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('paces concurrent text and file sends to the actual channel while another channel proceeds', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const starts: Array<{ time: number; channel: string; files: boolean }> = [];
+    const fetcher = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      starts.push({
+        time: performance.now(),
+        channel: new URL(String(url)).pathname,
+        files: init?.body instanceof FormData,
+      });
+      return successful('accepted-' + starts.length);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const a = adapter();
+    const sends = [
+      a.postMessage(THREAD, { markdown: 'first' }),
+      a.postMessage(THREAD, {
+        markdown: 'with file',
+        files: [{ filename: 'fixture.txt', data: Buffer.from('fixture') }],
+      }),
+      a.postMessage(THREAD, { markdown: 'third' }),
+      a.postMessage('discord:' + GUILD + ':' + PARENT + ':1580000000000000099', { markdown: 'independent' }),
+    ];
+    await vi.advanceTimersByTimeAsync(0);
+    expect(starts).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(30);
+    expect(starts).toHaveLength(2);
+    expect(starts[1].channel).toContain('1580000000000000099');
+    await vi.advanceTimersByTimeAsync(1069);
+    expect(starts).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(starts[2]).toEqual({ time: starts[0].time + 1100, channel: '/api/v10' + CHANNEL_PATH, files: true });
+    await vi.advanceTimersByTimeAsync(1100);
+    await Promise.all(sends);
+    expect(starts[3]).toEqual({ time: starts[0].time + 2200, channel: '/api/v10' + CHANNEL_PATH, files: false });
+  });
+
+  it('honors exhausted success headers before the next create and does not consume the receipt', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const fetcher = vi
+      .fn()
+      .mockImplementationOnce(async () =>
+        successful('first', { 'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset-After': '3' }),
+      )
+      .mockImplementationOnce(async () => successful('second'));
+    vi.stubGlobal('fetch', fetcher);
+    const a = adapter();
+    expect((await a.postMessage(THREAD, { markdown: 'first' })).id).toBe('first');
+    const second = a.postMessage(THREAD, { markdown: 'second' });
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(51);
+    expect((await second).id).toBe('second');
+  });
+
+  it('applies an explicit global 429 cooldown to another channel without retrying a file', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const fetcher = vi
+      .fn()
+      .mockImplementationOnce(
+        async () => new Response(JSON.stringify({ retry_after: 2, global: true }), { status: 429 }),
+      )
+      .mockImplementationOnce(async () => successful('independent'));
+    vi.stubGlobal('fetch', fetcher);
+    const a = adapter();
+    await expect(
+      a.postMessage(THREAD, {
+        markdown: 'with file',
+        files: [{ filename: 'fixture.txt', data: Buffer.from('fixture') }],
+      }),
+    ).rejects.toThrow('429');
+    const next = a.postMessage('discord:' + GUILD + ':' + PARENT + ':1580000000000000099', { markdown: 'other' });
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(51);
+    await next;
+    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 });

@@ -38,7 +38,8 @@ import {
   setTypingAdapter,
   stopTypingGrace,
 } from './modules/typing/index.js';
-import type { OutboundFile } from './channels/adapter.js';
+import type { DeliveryPartObserver, OutboundFile } from './channels/adapter.js';
+import { createDeliveryPartObserver, recoverInterruptedDeliveryParts } from './delivery-parts.js';
 import type { Session } from './types.js';
 
 const ACTIVE_POLL_MS = 1000;
@@ -149,6 +150,7 @@ export interface ChannelDeliveryAdapter {
     kind: string,
     content: string,
     files?: OutboundFile[],
+    deliveryParts?: DeliveryPartObserver,
   ): Promise<string | undefined>;
   setTyping?(channelType: string, platformId: string, threadId: string | null): Promise<void>;
   /**
@@ -286,6 +288,7 @@ export async function recoverInterruptedDeliveries(): Promise<void> {
       try {
         db = new Database(dbPath, { fileMustExist: true, timeout: 0 });
         const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_attempts'").get();
+        recoverInterruptedDeliveryParts(db);
         if (!table) continue;
         ensureDeliveryAttempts(db);
         const result = db
@@ -981,6 +984,7 @@ async function deliverMessage(
       msg.kind,
       msg.content,
       files,
+      ...(msg.channel_type === 'discord' ? [createDeliveryPartObserver(inDb, msg.id, msg.content)] : []),
     );
   } catch (err) {
     if (resolverSent && err instanceof DeliveryUnavailableError) {

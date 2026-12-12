@@ -1,4 +1,4 @@
-import type { OutboundFile } from './channels/adapter.js';
+import type { DeliveryPartObserver, OutboundFile } from './channels/adapter.js';
 import { getChannelAdapter, getChannelStartStates } from './channels/channel-registry.js';
 import { DeliveryUnavailableError } from './delivery-errors.js';
 
@@ -10,6 +10,7 @@ export async function deliverToChannel(
   kind: string,
   content: string,
   files?: OutboundFile[],
+  deliveryParts?: DeliveryPartObserver,
 ): Promise<string | undefined> {
   const adapter = getChannelAdapter(channelType);
   if (!adapter) {
@@ -19,5 +20,5 @@ export async function deliverToChannel(
       state === 'starting' || state === 'retrying',
     );
   }
-  return adapter.deliver(platformId, threadId, { kind, content: JSON.parse(content), files });
+  return adapter.deliver(platformId, threadId, { kind, content: JSON.parse(content), files, deliveryParts });
 }

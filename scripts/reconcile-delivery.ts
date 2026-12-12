@@ -28,7 +28,11 @@ try {
       .prepare(
         "SELECT message_out_id, state, attempts, last_error FROM delivery_attempts a WHERE state IN ('unknown', 'failed') AND NOT EXISTS (SELECT 1 FROM delivered d WHERE d.message_out_id=a.message_out_id AND d.status IN ('delivered','dropped')) ORDER BY message_out_id",
       )
-      .all();
+      .all() as Array<{ message_out_id: string }>;
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_parts'").get()) {
+      const parts = db.prepare('SELECT * FROM delivery_parts WHERE message_out_id=? ORDER BY part_index');
+      for (const row of rows) Object.assign(row, { parts: parts.all(row.message_out_id) });
+    }
     console.log(JSON.stringify(rows, null, 2));
   } else {
     // Requeueing requires a live source session: archived sessions are not
@@ -89,6 +93,13 @@ try {
         | { state: string }
         | undefined;
       if (!row || !['unknown', 'failed'].includes(row.state)) throw new Error('Message is not quarantined');
+      if (
+        confirmation === '--confirmed-not-delivered' &&
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_parts'").get() &&
+        db.prepare("SELECT 1 FROM delivery_parts WHERE message_out_id=? AND state='accepted'").get(messageId)
+      ) {
+        throw new Error('Cannot requeue: accepted delivery parts exist; recover only the missing parts');
+      }
       db.prepare("DELETE FROM delivered WHERE message_out_id = ? AND status = 'failed'").run(messageId);
       const delivered = db.prepare('SELECT 1 FROM delivered WHERE message_out_id = ?').get(messageId);
       if (delivered) throw new Error('Message already has a successful delivery receipt');
