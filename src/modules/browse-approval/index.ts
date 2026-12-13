@@ -1,4 +1,4 @@
-import fs from 'node:fs';
+import { readApprovalPointer, resolveApprovalRequester } from '../approvals/requester.js';
 import { deleteHostQuestionRender, setHostQuestionRender } from '../../channels/ask-question.js';
 import { getSession } from '../../db/sessions.js';
 import { getDeliveryAdapter, registerDeliveryAction } from '../../delivery.js';
@@ -15,12 +15,7 @@ import { notifyAgent } from '../approvals/primitive.js';
 import { BrowseControlClient } from './broker.js';
 import { DATA_DIR } from '../../config.js';
 import { BrowseRecordStore } from './records.js';
-import {
-  BrowseApprovalService,
-  resolveBrowseRequester,
-  validateBrowseRequest,
-  type BrowseRequester,
-} from './service.js';
+import { BrowseApprovalService, validateBrowseRequest, type BrowseRequester } from './service.js';
 
 const title = 'Chrome browser session';
 const records = new BrowseRecordStore(DATA_DIR);
@@ -61,14 +56,7 @@ registerDeliveryAction('request_browse_session', async (content, session, inDb) 
   try {
     const request = validateBrowseRequest(content);
     const pointerPath = hostCorrelationPath(session.agent_group_id, session.id);
-    let pointer = null;
-    try {
-      pointer = JSON.parse(fs.readFileSync(pointerPath, 'utf8'));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-
-    requester = resolveBrowseRequester(inDb, session, request, pointer);
+    requester = resolveApprovalRequester(inDb, session, request, readApprovalPointer(pointerPath));
     await service.request(session, request, requester);
   } catch (error) {
     log.warn('Browse session request failed', {

@@ -23,11 +23,15 @@ vi.mock('../../response-registry.js', () => ({
 }));
 vi.mock('../../session-manager.js', () => ({ hostCorrelationPath: () => '/does-not-exist/browse-pointer.json' }));
 vi.mock('../approvals/primitive.js', () => ({ notifyAgent: mocks.notify }));
+vi.mock('../approvals/requester.js', () => ({
+  resolveApprovalRequester: mocks.resolve,
+  readApprovalPointer: () => null,
+}));
 vi.mock('./service.js', () => ({
   BrowseApprovalService: class {
     request = mocks.request;
   },
-  resolveBrowseRequester: mocks.resolve,
+
   validateBrowseRequest: (value: unknown) => value,
 }));
 import './index.js';

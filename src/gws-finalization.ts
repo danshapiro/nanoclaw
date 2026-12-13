@@ -127,64 +127,7 @@ export async function sealAndDrainGwsCorrelation(opts: {
 }): Promise<GwsFinalizationReceipt> {
   const inputId = canonicalCorrelation(opts.inputId, 'input_id');
   const routeKey = canonicalCorrelation(opts.routeKey, 'route_key');
-  const socketPath = validateSocket(opts.socketPath);
-  const token = readCredential(opts.tokenFile, opts.credentialDirectory);
-  const body = Buffer.from(JSON.stringify({ input_id: inputId, route_key: routeKey }));
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 60_000) {
-    throw new Error('GWS finalization timeout is invalid');
-  }
-
-  const response = await new Promise<{ status: number; contentType: string; body: Buffer }>((resolve, reject) => {
-    let settled = false;
-    const finish = (): boolean => {
-      if (settled) return false;
-      settled = true;
-      clearTimeout(deadline);
-      return true;
-    };
-    const request = http.request(
-      {
-        socketPath,
-        path: CONTROL_PATH,
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          'Content-Length': String(body.length),
-        },
-      },
-      (incoming) => {
-        const chunks: Buffer[] = [];
-        let total = 0;
-        incoming.on('data', (chunk) => {
-          total += chunk.length;
-          if (total > MAX_RESPONSE_BYTES) {
-            request.destroy(new Error('GWS finalization response exceeded the size limit'));
-            return;
-          }
-          chunks.push(Buffer.from(chunk));
-        });
-        incoming.on('end', () => {
-          if (finish()) {
-            resolve({
-              status: incoming.statusCode ?? 0,
-              contentType: String(incoming.headers['content-type'] ?? ''),
-              body: Buffer.concat(chunks),
-            });
-          }
-        });
-      },
-    );
-    const deadline = setTimeout(() => {
-      request.destroy(new Error('GWS proxy seal-and-drain timed out'));
-    }, timeoutMs);
-    request.once('error', (error) => {
-      if (finish()) reject(error);
-    });
-    request.end(body);
-  });
-
+  const response = await postGwsControl(opts, CONTROL_PATH, { input_id: inputId, route_key: routeKey });
   if (response.status !== 200) throw new Error(`GWS proxy seal-and-drain returned HTTP ${response.status}`);
   if (response.contentType.toLowerCase().split(';', 1)[0].trim() !== 'application/json') {
     throw new Error('GWS proxy seal-and-drain returned a non-JSON receipt');
@@ -209,4 +152,74 @@ export async function sealAndDrainGwsCorrelation(opts: {
     throw new Error('GWS proxy seal-and-drain receipt did not prove the exact correlation was drained');
   }
   return { inputId, routeKey, sealed: true, drained: true };
+}
+
+/** Host-only requests over the protected systemd control socket. Never retry writes. */
+export function postGwsControl(
+  opts: ReturnType<typeof resolveGwsFinalizationConfig> & { timeoutMs?: number },
+  endpoint: typeof CONTROL_PATH | '/gmail/draft-review',
+  payload: object,
+) {
+  const socketPath = validateSocket(opts.socketPath);
+  const token = readCredential(opts.tokenFile, opts.credentialDirectory);
+  // A 120 KiB base64 draft decodes to 90 KiB. JSON escapes can expand that sixfold.
+  const responseLimit = endpoint === '/gmail/draft-review' ? 600 * 1024 : MAX_RESPONSE_BYTES;
+  const body = Buffer.from(JSON.stringify(payload));
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 60_000) {
+    throw new Error('GWS finalization timeout is invalid');
+  }
+
+  return new Promise<{ status: number; contentType: string; body: Buffer }>((resolve, reject) => {
+    let settled = false;
+    const finish = (): boolean => {
+      if (settled) return false;
+      settled = true;
+      clearTimeout(deadline);
+      return true;
+    };
+    const request = http.request(
+      {
+        socketPath,
+        path: endpoint,
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          'Content-Length': String(body.length),
+        },
+      },
+      (incoming) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        incoming.once('error', (error) => {
+          if (finish()) reject(error);
+        });
+        incoming.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > responseLimit) {
+            request.destroy(new Error('GWS control response exceeded the size limit'));
+            return;
+          }
+          chunks.push(Buffer.from(chunk));
+        });
+        incoming.on('end', () => {
+          if (finish()) {
+            resolve({
+              status: incoming.statusCode ?? 0,
+              contentType: String(incoming.headers['content-type'] ?? ''),
+              body: Buffer.concat(chunks),
+            });
+          }
+        });
+      },
+    );
+    const deadline = setTimeout(() => {
+      request.destroy(new Error('GWS proxy control request timed out'));
+    }, timeoutMs);
+    request.once('error', (error) => {
+      if (finish()) reject(error);
+    });
+    request.end(body);
+  });
 }

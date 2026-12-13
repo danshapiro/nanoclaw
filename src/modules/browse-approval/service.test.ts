@@ -1,12 +1,8 @@
+import { resolveApprovalRequester as resolveBrowseRequester } from '../approvals/requester.js';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Session } from '../../types.js';
-import {
-  BrowseApprovalService,
-  resolveBrowseRequester,
-  type BrowseRecord,
-  type BrowseDependencies,
-} from './service.js';
+import { BrowseApprovalService, type BrowseRecord, type BrowseDependencies } from './service.js';
 
 const session: Session = {
   id: 'sess-a',

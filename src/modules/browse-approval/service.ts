@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import type Database from 'better-sqlite3';
+import type { ApprovalRequester as BrowseRequester } from '../approvals/requester.js';
 import type { NormalizedOption } from '../../channels/ask-question.js';
 import type { ResponsePayload } from '../../response-registry.js';
 import type { Session } from '../../types.js';
 import { log } from '../../log.js';
 
+export type { BrowseRequester };
 export interface BrowseRequest {
   requestId: string;
   purpose: string;
@@ -12,14 +13,6 @@ export interface BrowseRequest {
   browser: string;
   hostInputId: string;
   routeKey: string;
-}
-export interface BrowseRequester {
-  userId: string;
-  channelType: string;
-  platformId: string;
-  threadId: string | null;
-  messagingGroupId: string | null;
-  isGroup: 0 | 1 | null;
 }
 export interface BrowseGrant {
   token: string;
@@ -102,73 +95,6 @@ export function validateBrowseRequest(content: Record<string, unknown>): BrowseR
   return Object.fromEntries(
     ['requestId', 'purpose', 'url', 'browser', 'hostInputId', 'routeKey'].map((key) => [key, content[key]]),
   ) as unknown as BrowseRequest;
-}
-
-export function resolveBrowseRequester(
-  db: Database.Database,
-  session: Session,
-  request: BrowseRequest,
-  pointer: { inputId?: unknown; routeKey?: unknown; sessionId?: unknown } | null,
-): BrowseRequester {
-  if (
-    pointer &&
-    (pointer.sessionId !== session.id ||
-      pointer.inputId !== request.hostInputId ||
-      pointer.routeKey !== request.routeKey)
-  ) {
-    throw new Error('Browse approval requires the current host input and route.');
-  }
-  if (!pointer) {
-    const latest = db
-      .prepare(
-        `SELECT host_accepted_input_id AS inputId, host_accepted_route_key AS routeKey, host_accepted_at AS acceptedAt FROM messages_in WHERE host_accepted_input_id IS NOT NULL AND kind IN ('chat','chat-sdk') AND channel_type='discord' AND trigger=1 ORDER BY host_accepted_at DESC, seq DESC LIMIT 1`,
-      )
-      .get() as { inputId: string; routeKey: string; acceptedAt: string } | undefined;
-    if (
-      !latest ||
-      latest.inputId !== request.hostInputId ||
-      latest.routeKey !== request.routeKey ||
-      !Number.isFinite(Date.parse(latest.acceptedAt)) ||
-      Date.now() - Date.parse(latest.acceptedAt) > 600000
-    )
-      throw new Error('Browse approval requires the current recently host-accepted human request.');
-  }
-  const rows = db
-    .prepare(
-      `SELECT content, channel_type, platform_id, thread_id, messaging_group_id, is_group, host_acceptance_ended_at, host_accepted_at FROM messages_in
-    WHERE host_accepted_input_id = ? AND host_accepted_route_key = ?
-      AND kind IN ('chat', 'chat-sdk') AND channel_type = 'discord' AND trigger = 1 ORDER BY seq DESC`,
-    )
-    .all(request.hostInputId, request.routeKey) as Array<{
-    content: string;
-    channel_type: string;
-    platform_id: string;
-    thread_id: string | null;
-    messaging_group_id: string | null;
-    is_group: 0 | 1 | null;
-    host_acceptance_ended_at: string | null;
-    host_accepted_at: string | null;
-  }>;
-  for (const row of rows) {
-    if (
-      row.host_acceptance_ended_at &&
-      (!row.host_accepted_at || Date.now() - Date.parse(row.host_accepted_at) > 600000)
-    )
-      continue;
-    const body = JSON.parse(row.content) as { senderId?: unknown; author?: { isMe?: boolean; isBot?: boolean } };
-    if (typeof body.senderId !== 'string' || !body.senderId || body.author?.isMe || body.author?.isBot) continue;
-    return {
-      userId: body.senderId,
-      channelType: row.channel_type,
-      platformId: row.platform_id,
-      threadId: row.thread_id,
-      messagingGroupId: row.messaging_group_id,
-      isGroup: row.is_group,
-    };
-  }
-  throw new Error(
-    'Browse approval requires a live host-accepted human Discord request. Scheduled or agent messages cannot approve browser access.',
-  );
 }
 
 /** The agent can request a card; only an actual matching platform click can grant a permit. */

@@ -1,3 +1,4 @@
+import { reviewGmailDraft } from './modules/email-review/gmail.js';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -213,5 +214,59 @@ describe('sealAndDrainGwsCorrelation', () => {
         tokenFile: control.tokenPath,
       }),
     ).rejects.toThrow(/socket|0660|host-service/i);
+  });
+});
+
+describe('Gmail review on the host control socket', () => {
+  const target = { account: 'personal', draftId: 'r-draft' } as const;
+  it('accepts a complete Gmail preview when JSON escaping exceeds the small receipt limit', async () => {
+    const preview = {
+      from: 'me@example.org',
+      to: 'outside@example.com',
+      cc: '',
+      bcc: '',
+      subject: 'Data',
+      body: '&'.repeat(14000),
+      revision: 'v',
+    };
+    const control = await controlServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(preview).replaceAll('&', '\\u0026'));
+    });
+    await expect(
+      reviewGmailDraft(
+        { ...target, action: 'inspect' },
+        { socketPath: control.socketPath, tokenFile: control.tokenPath },
+      ),
+    ).resolves.toEqual(preview);
+  });
+  it('uses the same private control socket and sends only the revision the card showed', async () => {
+    const requestBody = { ...target, action: 'send', revision: 'rev' } as const;
+    const control = await controlServer((request, response, body) => {
+      expect(request.url).toBe('/gmail/draft-review');
+      expect(request.headers.authorization).toBe('Bearer test-finalization-token-0123456789abcdef');
+      expect(JSON.parse(body)).toEqual(requestBody);
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end('{"status":"sent"}');
+    });
+    await expect(
+      reviewGmailDraft(requestBody, { socketPath: control.socketPath, tokenFile: control.tokenPath }),
+    ).resolves.toEqual({ status: 'sent' });
+  });
+  it.each([
+    [409, '{}', /changed/],
+    [200, '{"status":"discarded"}', /confirm/],
+    [429, '{}', /rate/i],
+  ] as const)('rejects stale, invalid or refused receipts (%s)', async (status, body, message) => {
+    const control = await controlServer((_req, res) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(body);
+    });
+    await expect(
+      reviewGmailDraft(
+        { ...target, action: 'send', revision: 'rev' },
+        { socketPath: control.socketPath, tokenFile: control.tokenPath },
+      ),
+    ).rejects.toThrow(message);
   });
 });

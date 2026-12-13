@@ -25,3 +25,4 @@ import './self-mod/index.js';
 import './managed-repos/index.js';
 
 import './browse-approval/index.js';
+import './email-review/index.js';
