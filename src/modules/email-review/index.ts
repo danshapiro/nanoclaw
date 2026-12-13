@@ -57,9 +57,10 @@ registerDeliveryAction('request_email_review', async (content, session, inDb) =>
     const questionId = prefix + randomUUID();
     try {
       const preview = await reviewGmailDraft({ ...draft, action: 'inspect' });
-      const messageId = await postReview(channelId, userId, questionId, preview);
+      const messageId = await postReview(channelId, userId, questionId, account, preview);
       setHostQuestionRender(questionId, {
         title: 'Review email',
+        preserveEmbed: true,
         options: choices.map(({ label, value }) => ({ label, value, selectedLabel: 'You chose ' + label + '.' })),
       });
       const timer = setTimeout(() => {

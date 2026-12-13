@@ -1,5 +1,5 @@
 import type { PendingApproval, PendingQuestion, Session } from '../types.js';
-import { getHostQuestionRender } from '../channels/ask-question.js';
+import { getHostQuestionRender, type QuestionRender } from '../channels/ask-question.js';
 import { getDb, hasTable } from './connection.js';
 
 // ── Sessions ──
@@ -261,9 +261,7 @@ export function getPendingApprovalsByAction(action: string): PendingApproval[] {
  * card, regardless of whether it was persisted as a pending_question (generic
  * ask_user_question) or a pending_approval (self-mod / OneCLI credential).
  */
-export function getAskQuestionRender(
-  id: string,
-): { title: string; options: import('../channels/ask-question.js').NormalizedOption[] } | undefined {
+export function getAskQuestionRender(id: string): QuestionRender | undefined {
   const hostRender = getHostQuestionRender(id);
   if (hostRender) return hostRender;
   const q = getPendingQuestion(id);

@@ -1,6 +1,9 @@
 import type { ChannelSetup } from '../../channels/adapter.js';
 import { handleForwardedEvent } from '../../channels/chat-sdk-bridge.js';
 import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { DeliveryActionHandler } from '../../delivery.js';
 import type { Session } from '../../types.js';
@@ -13,10 +16,17 @@ import {
 import { getHostQuestionRender } from '../../channels/ask-question.js';
 
 const mocks = vi.hoisted(() => ({
+  root: '',
   actions: new Map<string, DeliveryActionHandler>(),
   notify: vi.fn(),
   control: vi.fn(),
   owner: vi.fn(),
+}));
+vi.mock('../../config.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../config.js')>()),
+  get NANOCLAW_ROOT() {
+    return mocks.root;
+  },
 }));
 vi.mock('../../delivery.js', () => ({
   registerDeliveryAction: (key: string, fn: DeliveryActionHandler) => mocks.actions.set(key, fn),
@@ -42,7 +52,10 @@ const input = { ...target, hostInputId: 'in-1', routeKey: 'route', body: 'invent
 const discord = vi.fn();
 let db: Database.Database;
 const request = () => mocks.actions.get('request_email_review')!(input, session, db, 'out');
-const card = (index = 0) => JSON.parse(discord.mock.calls[index][1].body);
+const card = (index = 0) => {
+  const body = discord.mock.calls[index][1].body;
+  return JSON.parse(body instanceof FormData ? String(body.get('payload_json')) : body);
+};
 const click = (value = 'send'): ResponsePayload => ({
   questionId: card().components[0].components[0].custom_id.split(':')[1],
   value,
@@ -54,6 +67,9 @@ const click = (value = 'send'): ResponsePayload => ({
 });
 const respond = (payload: ResponsePayload) => getResponseHandlers().at(-1)!(payload);
 beforeEach(() => {
+  mocks.root = fs.mkdtempSync(path.join(os.tmpdir(), 'email-review-'));
+  fs.writeFileSync(path.join(mocks.root, 'email-personal.jpg'), 'personal image');
+  fs.writeFileSync(path.join(mocks.root, 'email-glowforge.png'), 'company image');
   vi.useFakeTimers();
   vi.stubEnv('DISCORD_BOT_TOKEN', 'test');
   vi.stubGlobal(
@@ -74,6 +90,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   db.close();
+  fs.rmSync(mocks.root, { recursive: true, force: true });
 });
 it('posts the saved draft with a single owner alert and only three choices in the requesting thread', async () => {
   await request();
@@ -158,6 +175,11 @@ it('never truncates a long message or lets Markdown break out of a code block', 
   await posting;
   const parts = discord.mock.calls.map((_, i) => card(i));
   expect(parts.length).toBeGreaterThan(1);
+  for (const part of parts) {
+    expect(part.embeds[0].title).toContain('Personal Gmail');
+    expect(part.embeds[0].thumbnail.url).toBe('attachment://email-personal.jpg');
+    expect(part.embeds[0].footer.text).toContain(draft.from);
+  }
   const text = parts
     .map((p) => {
       const description = p.embeds[0].description;
@@ -217,7 +239,14 @@ it.each([
   await handleForwardedEvent(event('42'), adapter, setup, 'test', callback);
   await onAction.mock.results[0].value;
   expect(onAction.mock.calls[0][1]).toBe(value);
-  expect(JSON.parse(callback.mock.calls[1][1].body).data.components).toEqual([]);
+  const ack = JSON.parse(callback.mock.calls[1][1].body).data;
+  expect(ack.components).toEqual([]);
+  expect(ack.content).toContain(card().components[0].components[index].label);
+  // Omit the original embed and its attachments from both edits so Discord preserves them.
+  for (const edit of [ack, card(1)]) {
+    expect(edit.embeds).toBeUndefined();
+    expect(edit.attachments).toBeUndefined();
+  }
   if (status) expect(mocks.control).toHaveBeenLastCalledWith({ ...target, action: value, revision: draft.revision });
   else expect(mocks.control).toHaveBeenCalledTimes(1);
 });
@@ -248,4 +277,29 @@ it('does not flood Discord with fragmented code or offer a partial review', asyn
   await posting;
   expect(discord).not.toHaveBeenCalled();
   expect(mocks.notify).toHaveBeenCalledOnce();
+});
+
+it.each([
+  ['personal', 'Personal Gmail', 'email-personal.jpg', 'personal image'],
+  ['glowforge', 'Glowforge', 'email-glowforge.png', 'company image'],
+])('identifies the %s account in the alert, title and corner thumbnail', async (account, label, filename, bytes) => {
+  await mocks.actions.get('request_email_review')!({ ...input, account }, session, db, 'out');
+  const message = card();
+  expect(message.content).toContain(label);
+  expect(message.embeds[0].title).toContain(label);
+  expect(message.embeds[0].thumbnail.url).toBe('attachment://' + filename);
+  expect(message.embeds[0].description).toContain('From: ' + draft.from);
+  const init = discord.mock.calls[0][1];
+  expect(init.headers['Content-Type']).toBeUndefined();
+  const file = init.body.get('files[0]');
+  expect(file.name).toBe(filename);
+  expect(await file.text()).toBe(bytes);
+});
+it('keeps a clearly labeled review usable if a sender image is missing', async () => {
+  fs.unlinkSync(path.join(mocks.root, 'email-personal.jpg'));
+  await request();
+  expect(card().embeds[0].title).toContain('Personal Gmail');
+  expect(card().embeds[0].thumbnail).toBeUndefined();
+  expect(card().embeds[0].description).toContain(draft.from);
+  expect(canDispatchPlatformAction(click())).toBe(true);
 });

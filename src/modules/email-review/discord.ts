@@ -1,6 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { NANOCLAW_ROOT } from '../../config.js';
+import { log } from '../../log.js';
 import { DiscordSendPacer } from '../../channels/discord-send-pacing.js';
 import { readEnvFile } from '../../env.js';
-import type { Preview } from './gmail.js';
+import type { Draft, Preview } from './gmail.js';
 
 // Discord's native button styles include green Success, which the Chat SDK omits.
 export const choices = [
@@ -9,18 +13,45 @@ export const choices = [
   { label: 'Send', value: 'send', style: 3 },
 ];
 
+const senders = {
+  personal: { label: 'Personal Gmail', filename: 'email-personal.jpg', mime: 'image/jpeg', color: 0x4285f4 },
+  glowforge: { label: 'Glowforge', filename: 'email-glowforge.png', mime: 'image/png', color: 0x00a1aa },
+};
+
+// These small assets belong to the private host configuration. They are only
+// attached to the Discord review, never to the saved or outgoing email.
+function senderImage(account: Draft['account']) {
+  const { filename, mime } = senders[account];
+  try {
+    return new File([new Uint8Array(fs.readFileSync(path.join(NANOCLAW_ROOT, filename)))], filename, { type: mime });
+  } catch (error) {
+    log.warn('Email review sender image unavailable', { account, code: (error as NodeJS.ErrnoException).code });
+    return undefined;
+  }
+}
+
 async function message(
   channelId: string,
   payload: object,
-  { messageId, pacer }: { messageId?: string; pacer?: DiscordSendPacer },
+  { messageId, pacer, image }: { messageId?: string; pacer?: DiscordSendPacer; image?: File },
 ) {
   const token = process.env.DISCORD_BOT_TOKEN || readEnvFile(['DISCORD_BOT_TOKEN']).DISCORD_BOT_TOKEN;
   if (!token || !/^\d+$/.test(channelId)) throw new Error('Missing Discord destination or token');
   const url = 'https://discord.com/api/v10/channels/' + channelId + '/messages' + (messageId ? '/' + messageId : '');
+  const headers: Record<string, string> = { Authorization: 'Bot ' + token };
+  let body: FormData | string;
+  if (image) {
+    body = new FormData();
+    body.set('payload_json', JSON.stringify({ ...payload, attachments: [{ id: 0, filename: image.name }] }));
+    body.set('files[0]', image);
+  } else {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(payload);
+  }
   const response = await fetch(url, {
     method: messageId ? 'PATCH' : 'POST',
-    headers: { Authorization: 'Bot ' + token, 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    headers,
+    body,
     signal: AbortSignal.timeout(15000),
   });
   pacer?.observeHeaders(channelId, response.headers);
@@ -56,7 +87,7 @@ function pages(preview: Preview) {
   return chunks;
 }
 
-function reviewControls(userId: string, questionId: string) {
+function reviewControls(userId: string, questionId: string, label: string) {
   const buttons = choices.map(({ label, style }, idx) => ({
     type: 2,
     style,
@@ -64,24 +95,39 @@ function reviewControls(userId: string, questionId: string) {
     custom_id: `ncq:${questionId}:${idx}`,
   }));
   return {
-    content: `<@${userId}> Review this draft before sending. It stays in drafts if unanswered for 3 hours.`,
+    content: `<@${userId}> Review before sending from **${label}**. No response in 3 hours leaves it in drafts.`,
     allowed_mentions: { parse: [], users: [userId] },
     components: [{ type: 1, components: buttons }],
   };
 }
 
-export async function postReview(channelId: string, userId: string, questionId: string, preview: Preview) {
+export async function postReview(
+  channelId: string,
+  userId: string,
+  questionId: string,
+  account: Draft['account'],
+  preview: Preview,
+) {
   const chunks = pages(preview);
+  const { label, color } = senders[account];
+  const image = senderImage(account);
   const pacer = new DiscordSendPacer();
   let messageId = '';
   for (const [i, description] of chunks.entries()) {
-    const title =
-      chunks.length === 1 ? 'Review email' : `Review email · ${questionId.slice(-6)} · ${i + 1} of ${chunks.length}`;
+    const page = chunks.length === 1 ? '' : ` · ${questionId.slice(-6)} · ${i + 1} of ${chunks.length}`;
     const payload = {
-      embeds: [{ title, description }],
-      ...(i === chunks.length - 1 ? reviewControls(userId, questionId) : { allowed_mentions: { parse: [] } }),
+      embeds: [
+        {
+          title: `From ${label}${page}`,
+          color,
+          description,
+          ...(image && { thumbnail: { url: 'attachment://' + image.name } }),
+          ...(chunks.length > 1 && { footer: { text: 'From: ' + preview.from } }),
+        },
+      ],
+      ...(i === chunks.length - 1 ? reviewControls(userId, questionId, label) : { allowed_mentions: { parse: [] } }),
     };
-    messageId = await pacer.run(channelId, () => message(channelId, payload, { pacer }));
+    messageId = await pacer.run(channelId, () => message(channelId, payload, { pacer, image }));
   }
   return messageId;
 }

@@ -683,6 +683,10 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
             : undefined;
         const accepted = setupConfig.onActionPreflight?.(questionId, selectedOption, userId, receipt);
         if (accepted === false) return;
+        if (render?.preserveEmbed) {
+          void setupConfig.onAction(questionId, selectedOption, userId, receipt);
+          return;
+        }
 
         // Update the card to show the selected answer and remove buttons
         try {
@@ -1073,15 +1077,17 @@ export async function handleForwardedEvent(
             data:
               accepted === false
                 ? { content: 'This approval is unavailable or belongs to a different requester.', flags: 64 }
-                : {
-                    embeds: [
-                      {
-                        title: cardTitle,
-                        description: `${originalDescription}\n\n${selectedLabel}`,
-                      },
-                    ],
-                    components: [], // remove buttons
-                  },
+                : render?.preserveEmbed
+                  ? { content: selectedLabel, components: [] }
+                  : {
+                      embeds: [
+                        {
+                          title: cardTitle,
+                          description: `${originalDescription}\n\n${selectedLabel}`,
+                        },
+                      ],
+                      components: [], // remove buttons
+                    },
           }),
         });
       } catch (err) {

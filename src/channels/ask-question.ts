@@ -45,13 +45,20 @@ export interface AskQuestionPayload {
   options: NormalizedOption[];
 }
 
-const hostQuestionRenders = new Map<string, { title: string; options: NormalizedOption[] }>();
+export interface QuestionRender {
+  title: string;
+  options: NormalizedOption[];
+  /** The host module updates the message without replacing its rich preview. */
+  preserveEmbed?: boolean;
+}
+
+const hostQuestionRenders = new Map<string, QuestionRender>();
 
 /** Host-only transient cards do not become generic agent questions or approvals. */
-export function setHostQuestionRender(id: string, render: { title: string; options: NormalizedOption[] }): void {
+export function setHostQuestionRender(id: string, render: QuestionRender): void {
   hostQuestionRenders.set(id, render);
 }
-export function getHostQuestionRender(id: string): { title: string; options: NormalizedOption[] } | undefined {
+export function getHostQuestionRender(id: string): QuestionRender | undefined {
   return hostQuestionRenders.get(id);
 }
 export function deleteHostQuestionRender(id: string): void {
