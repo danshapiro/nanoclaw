@@ -23,7 +23,7 @@ import { SqliteStateAdapter } from '../state-sqlite.js';
 import { registerWebhookAdapter } from '../webhook-server.js';
 import { getAskQuestionRender } from '../db/sessions.js';
 import { getMessagingGroupWithAgentCount } from '../db/messaging-groups.js';
-import { normalizeOptions, type NormalizedOption } from './ask-question.js';
+import { normalizeOptions, type NormalizedOption, type QuestionRender } from './ask-question.js';
 import { normalizeDiscordApplicationCommandInteraction } from './discord-commands.js';
 import type { ChannelAdapter, ChannelSetup, InboundMessage } from './adapter.js';
 import {
@@ -663,7 +663,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         const userId = event.user?.userId || '';
 
         // Resolve render metadata BEFORE dispatching onAction (which deletes the row).
-        const render = getAskQuestionRender(questionId);
+        const render: QuestionRender | undefined = getAskQuestionRender(questionId);
         // New format: button id/value is an integer index into options (kept
         // short to fit Telegram's 64-byte callback_data cap). Old format:
         // the full value is embedded in actionId/value directly.
@@ -1049,7 +1049,7 @@ export async function handleForwardedEvent(
       const originalEmbeds =
         ((interaction.message as Record<string, unknown>)?.embeds as Array<Record<string, unknown>>) || [];
       const originalDescription = (originalEmbeds[0]?.description as string) || '';
-      const render = questionId ? getAskQuestionRender(questionId) : undefined;
+      const render: QuestionRender | undefined = questionId ? getAskQuestionRender(questionId) : undefined;
       // Discord custom_id mirrors the new index-based encoding (see Button
       // construction). Decode back to the real option value for downstream.
       const selectedOption = resolveSelectedOption(render, tail, tail);
