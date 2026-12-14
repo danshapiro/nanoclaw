@@ -126,9 +126,13 @@ async function complete(questionId: string, choice: string) {
   deleteHostQuestionRender(questionId);
   let outcome = choice === 'expired' ? 'Review expired. Left in drafts.' : 'Left in drafts.';
   try {
-    if (choice === 'send' || choice === 'discard') {
-      await reviewGmailDraft({ ...state.draft, action: choice, revision: state.revision });
-      outcome = choice === 'send' ? 'Email sent.' : 'Draft discarded.';
+    if (choice === 'send-yente' || choice === 'send-dan') {
+      const mode = choice === 'send-yente' ? 'yente' : 'dan';
+      await reviewGmailDraft({ ...state.draft, action: 'send', mode, revision: state.revision });
+      outcome = mode === 'yente' ? 'Email sent (Yente).' : 'Email sent (Dan).';
+    } else if (choice === 'discard') {
+      await reviewGmailDraft({ ...state.draft, action: 'discard', revision: state.revision });
+      outcome = 'Draft discarded.';
     }
     log.info('Email review completed', { questionId, choice });
   } catch (error) {

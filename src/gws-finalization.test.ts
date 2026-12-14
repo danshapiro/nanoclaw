@@ -240,19 +240,22 @@ describe('Gmail review on the host control socket', () => {
       ),
     ).resolves.toEqual(preview);
   });
-  it('uses the same private control socket and sends only the revision the card showed', async () => {
-    const requestBody = { ...target, action: 'send', revision: 'rev' } as const;
-    const control = await controlServer((request, response, body) => {
-      expect(request.url).toBe('/gmail/draft-review');
-      expect(request.headers.authorization).toBe('Bearer test-finalization-token-0123456789abcdef');
-      expect(JSON.parse(body)).toEqual(requestBody);
-      response.writeHead(200, { 'Content-Type': 'application/json' });
-      response.end('{"status":"sent"}');
-    });
-    await expect(
-      reviewGmailDraft(requestBody, { socketPath: control.socketPath, tokenFile: control.tokenPath }),
-    ).resolves.toEqual({ status: 'sent' });
-  });
+  it.each(['yente', 'dan'] as const)(
+    'uses the same private control socket and sends only the revision the card showed (%s)',
+    async (mode) => {
+      const requestBody = { ...target, action: 'send', mode, revision: 'rev' } as const;
+      const control = await controlServer((request, response, body) => {
+        expect(request.url).toBe('/gmail/draft-review');
+        expect(request.headers.authorization).toBe('Bearer test-finalization-token-0123456789abcdef');
+        expect(JSON.parse(body)).toEqual(requestBody);
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.end('{"status":"sent"}');
+      });
+      await expect(
+        reviewGmailDraft(requestBody, { socketPath: control.socketPath, tokenFile: control.tokenPath }),
+      ).resolves.toEqual({ status: 'sent' });
+    },
+  );
   it.each([
     [409, '{}', /changed/],
     [200, '{"status":"discarded"}', /confirm/],
@@ -264,7 +267,7 @@ describe('Gmail review on the host control socket', () => {
     });
     await expect(
       reviewGmailDraft(
-        { ...target, action: 'send', revision: 'rev' },
+        { ...target, action: 'send', mode: 'yente', revision: 'rev' },
         { socketPath: control.socketPath, tokenFile: control.tokenPath },
       ),
     ).rejects.toThrow(message);

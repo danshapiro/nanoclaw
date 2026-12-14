@@ -56,7 +56,7 @@ const card = (index = 0) => {
   const body = discord.mock.calls[index][1].body;
   return JSON.parse(body instanceof FormData ? String(body.get('payload_json')) : body);
 };
-const click = (value = 'send'): ResponsePayload => ({
+const click = (value = 'send-yente'): ResponsePayload => ({
   questionId: card().components[0].components[0].custom_id.split(':')[1],
   value,
   userId: '42',
@@ -92,11 +92,13 @@ afterEach(async () => {
   db.close();
   fs.rmSync(mocks.root, { recursive: true, force: true });
 });
-it('posts the saved draft with a single owner alert and only three choices in the requesting thread', async () => {
+it('posts the saved draft with a single owner alert and four choices in the requesting thread', async () => {
   await request();
   expect(mocks.control).toHaveBeenCalledExactlyOnceWith({ ...target, action: 'inspect' });
   expect(discord.mock.calls[0][0]).toBe('https://discord.com/api/v10/channels/77/messages');
   expect(card().content).toContain('<@42>');
+  expect(card().content).toContain('Send (Yente)');
+  expect(card().content).toContain('Send (Dan)');
   expect(card().allowed_mentions).toEqual({ parse: [], users: ['42'] });
   const description = card().embeds[0].description;
   for (const text of [draft.from, draft.to, draft.cc, draft.bcc, draft.subject, draft.body])
@@ -105,7 +107,8 @@ it('posts the saved draft with a single owner alert and only three choices in th
   expect(card().components[0].components.map((b: { label: string; style: number }) => [b.label, b.style])).toEqual([
     ['Discard', 4],
     ['Leave in drafts', 2],
-    ['Send', 3],
+    ['Send (Yente)', 3],
+    ['Send (Dan)', 2],
   ]);
 });
 it('requires the original Discord component and consumes a send exactly once, including concurrent clicks', async () => {
@@ -115,6 +118,7 @@ it('requires the original Discord component and consumes a send exactly once, in
     { transportReceipt: undefined },
     { userId: '88' },
     { value: 'yes' },
+    { value: 'send' },
     { transportReceipt: { ...p.transportReceipt!, channelId: '3' } },
     { transportReceipt: { ...p.transportReceipt!, messageId: '5' } },
   ]) {
@@ -127,10 +131,17 @@ it('requires the original Discord component and consumes a send exactly once, in
   await expect(respond(p)).rejects.toBeInstanceOf(RejectedPlatformAction);
   await expect(first).resolves.toBe(true);
   expect(mocks.control).toHaveBeenCalledTimes(2);
-  expect(mocks.control).toHaveBeenLastCalledWith({ ...target, action: 'send', revision: 'r1' });
-  expect(card(1).content).toMatch(/sent/i);
+  expect(mocks.control).toHaveBeenLastCalledWith({ ...target, action: 'send', mode: 'yente', revision: 'r1' });
+  expect(card(1).content).toBe('Email sent (Yente).');
   expect(card(1).components).toEqual([]);
   expect(getHostQuestionRender(p.questionId)).toBeUndefined();
+});
+it('sends plain text with Dan signature when Send (Dan) is clicked', async () => {
+  await request();
+  mocks.control.mockResolvedValueOnce({ status: 'sent' });
+  await respond(click('send-dan'));
+  expect(mocks.control).toHaveBeenLastCalledWith({ ...target, action: 'send', mode: 'dan', revision: 'r1' });
+  expect(card(1).content).toBe('Email sent (Dan).');
 });
 it('leaves the draft alone and prevents later use of the same card', async () => {
   await request();
@@ -191,14 +202,15 @@ it('never truncates a long message or lets Markdown break out of a code block', 
     .join('');
   expect(text.endsWith(body)).toBe(true);
   for (const p of parts.slice(0, -1)) expect(p.components?.length ?? 0).toBe(0);
-  expect(parts.at(-1).components[0].components).toHaveLength(3);
+  expect(parts.at(-1).components[0].components).toHaveLength(4);
 });
 
 it.each([
-  [0, 'discard', 'discarded'],
-  [1, 'leave', ''],
-  [2, 'send', 'sent'],
-] as const)('routes Discord button %s through the gateway to %s', async (index, value, status) => {
+  [0, 'discard', { action: 'discard' }, 'discarded'],
+  [1, 'leave', null, ''],
+  [2, 'send-yente', { action: 'send', mode: 'yente' }, 'sent'],
+  [3, 'send-dan', { action: 'send', mode: 'dan' }, 'sent'],
+] as const)('routes Discord button %s (%s) through the gateway', async (index, value, controlArgs, status) => {
   await request();
   const payload = (...args: Parameters<ChannelSetup['onAction']>): ResponsePayload => ({
     channelType: 'discord',
@@ -247,7 +259,8 @@ it.each([
     expect(edit.embeds).toBeUndefined();
     expect(edit.attachments).toBeUndefined();
   }
-  if (status) expect(mocks.control).toHaveBeenLastCalledWith({ ...target, action: value, revision: draft.revision });
+  if (controlArgs)
+    expect(mocks.control).toHaveBeenLastCalledWith({ ...target, ...controlArgs, revision: draft.revision });
   else expect(mocks.control).toHaveBeenCalledTimes(1);
 });
 it('does not post competing cards for one draft and lets a new request follow Leave', async () => {

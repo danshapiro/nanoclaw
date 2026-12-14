@@ -10,8 +10,11 @@ export type Preview = {
   body: string;
   revision: string;
 };
+export type SendMode = 'yente' | 'dan';
 type Inspect = Draft & { action: 'inspect' };
-type Decision = Draft & { action: 'send' | 'discard'; revision: string };
+type Decision =
+  | (Draft & { action: 'send'; mode: SendMode; revision: string })
+  | (Draft & { action: 'discard'; revision: string });
 type Config = ReturnType<typeof resolveGwsFinalizationConfig>;
 
 export class ReviewRefused extends Error {}

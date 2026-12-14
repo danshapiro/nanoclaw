@@ -10,7 +10,8 @@ import type { Draft, Preview } from './gmail.js';
 export const choices = [
   { label: 'Discard', value: 'discard', style: 4 },
   { label: 'Leave in drafts', value: 'leave', style: 2 },
-  { label: 'Send', value: 'send', style: 3 },
+  { label: 'Send (Yente)', value: 'send-yente', style: 3 },
+  { label: 'Send (Dan)', value: 'send-dan', style: 2 },
 ];
 
 const senders = {
@@ -95,7 +96,7 @@ function reviewControls(userId: string, questionId: string, label: string) {
     custom_id: `ncq:${questionId}:${idx}`,
   }));
   return {
-    content: `<@${userId}> Review before sending from **${label}**. No response in 3 hours leaves it in drafts.`,
+    content: `<@${userId}> Review before sending from **${label}**. **Send (Yente)** adds *Sent by Yente, Dan's AI agent* at the top and *Sent by Yente* at the bottom; **Send (Dan)** adds \`--dan\` at the bottom. No response in 3 hours leaves it in drafts.`,
     allowed_mentions: { parse: [], users: [userId] },
     components: [{ type: 1, components: buttons }],
   };
