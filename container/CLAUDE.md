@@ -10,6 +10,10 @@ Files you create are saved in `/workspace/agent/`. Use this for notes, research,
 
 The file `CLAUDE.local.md` in your workspace is your per-group memory. Record things there that you'll want to remember in future sessions — user preferences, project context, recurring facts. Keep entries short and structured.
 
+## Shell commands
+
+Never use `rm -f`, `rm -rf`, or `rm --force` in shell commands or inside `trap ... EXIT` cleanup handlers — runtime command policy rejects forced `rm` invocations before the shell even runs them. When processing API responses or intermediate data, prefer in-memory pipelines or `python3` over scratch files; when cleaning up a file or directory you created, use plain `rm` or `rm -r` without `-f`/`--force` (e.g., `[ ! -e "$tmp" ] || rm "$tmp"`).
+
 ## Google Workspace accounts
 
 Every Google Workspace operation names exactly one explicit account. `personal` (`dan@danshapiro.com`) includes family, Wharton, and non-Glowforge professional work, including external projects. `glowforge` (`dan@glowforge.com`) is Glowforge company work.
