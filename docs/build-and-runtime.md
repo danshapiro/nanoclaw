@@ -47,8 +47,8 @@ host-stamped input and route; the host resolves the actual human from its
 inbound DB and posts Allow session / Cancel in that Discord conversation.
 Only a matching Discord component receipt for that human, channel and card can
 grant access. Stop and native-session closure revoke it; pending requests expire
-after three hours. The broker independently enforces ten-minute idle expiry and
-a one-hour maximum. Container sleep does not close an active conversation.
+after three hours. The broker expires approval after one idle hour. Each completed browser
+call renews the hour. Related follow-ups can reuse the approval without a total cap. Container sleep does not close an active conversation.
 
 The host controls Browse through Unix HTTP at
 `/srv/opencode-browse/control/broker.sock` (`NANOCLAW_BROWSE_CONTROL_SOCKET` may
@@ -141,8 +141,9 @@ Browse helper reads it and sends it to the broker without printing it. No new
 agent environment or image-installed command is required.
 
 Pending approvals expire after three hours. Active grants end through Stop,
-task completion, native-session retirement, ten minutes idle or a one-hour
-maximum. Failed revocation removes the helper token, reports uncertainty and
+explicit release, native-session retirement or one hour of inactivity.
+After the initial deadline the host checks the exact grant through
+`POST /sessions/check` every 30 seconds without renewing it. Failed revocation removes the helper token, reports uncertainty and
 retains retry controls. Startup invalidates retained access records before
 resetting the broker; failure leaves new requests blocked. A small host-only
 index contains active session identifiers for this cleanup, not credentials

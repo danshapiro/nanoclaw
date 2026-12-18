@@ -37,6 +37,12 @@ export class BrowseControlClient {
   async grant(request: { sessionId: string; requestId: string; browser: string }): Promise<BrowseGrant> {
     return (await this.request('POST', '/sessions', request)) as BrowseGrant;
   }
+  async active(sessionId: string, token: string): Promise<boolean> {
+    const result = await this.request('POST', '/sessions/check', { sessionId, token });
+    if (!result || typeof result !== 'object' || !('active' in result) || typeof result.active !== 'boolean')
+      throw new Error('Browse control returned an invalid session status.');
+    return result.active;
+  }
   async revoke(sessionId: string): Promise<void> {
     await this.request('DELETE', `/sessions/${encodeURIComponent(sessionId)}`);
   }

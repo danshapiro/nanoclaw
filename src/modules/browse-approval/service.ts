@@ -20,7 +20,6 @@ export interface BrowseGrant {
   requestId: string;
   browser: string;
   expiresAt: string;
-  maximumExpiresAt: string;
 }
 export interface BrowseRecord {
   status: 'pending' | 'approved' | 'stopping' | 'revocation_failed' | 'cancelled' | 'expired' | 'ended';
@@ -34,6 +33,7 @@ export interface BrowseRecord {
 export interface BrowseDependencies {
   broker: {
     grant(request: { sessionId: string; requestId: string; browser: string }): Promise<BrowseGrant>;
+    active(sessionId: string, token: string): Promise<boolean>;
     revoke(sessionId: string): Promise<void>;
     reset(): Promise<void>;
   };
@@ -63,6 +63,7 @@ interface State {
   questionId: string;
   status: 'pending' | 'granting' | 'approved' | 'stopping' | 'revocation_failed' | 'cancelled' | 'expired' | 'ended';
   pendingDeadline: number;
+  approval?: { token: string; checkAt: number };
   nextRevokeAt?: number;
   requestedEndStatus?: 'cancelled' | 'expired' | 'ended';
   card?: { channelType: string; platformId: string; threadId: string | null; messageId: string };
@@ -244,7 +245,7 @@ export class BrowseApprovalService {
       state.card = await this.deps.sendCard(
         session,
         state.questionId,
-        `Allow browser access for this task?\n\n${request.purpose}\nStarting page: ${request.url}\nBrowser: ${request.browser}\n\nThis session can use existing signed-in accounts. It does not authorize purchases or other unrelated actions. Access ends when stopped, after ten minutes idle, or after one hour.`,
+        `Allow browser access for this task?\n\n${request.purpose}\nStarting page: ${request.url}\nBrowser: ${request.browser}\n\nThis session can use existing signed-in accounts. It does not authorize purchases or other unrelated actions. Access ends when stopped, when the conversation closes, or after one hour without browser activity. Related follow-ups can reuse this approval.`,
         options(false),
         requester,
       );
@@ -324,7 +325,7 @@ export class BrowseApprovalService {
         grant.requestId !== state.request.requestId ||
         grant.browser !== state.request.browser ||
         !grant.token ||
-        !Number.isFinite(Date.parse(grant.maximumExpiresAt))
+        !Number.isFinite(Date.parse(grant.expiresAt))
       )
         throw new Error('Browse broker returned an invalid session grant.');
       state.status = 'approved';
@@ -337,10 +338,10 @@ export class BrowseApprovalService {
         options(true),
         state.requester,
       );
-      this.arm(state, Date.parse(grant.maximumExpiresAt) - this.deps.now());
+      state.approval = { token: grant.token, checkAt: Date.parse(grant.expiresAt) };
       this.deps.notify(
         state.session,
-        'Browse session approved by the requesting human. The current task can continue; finish with browse end.',
+        'Browse session approved by the requesting human. Continue the task and leave access open for related follow-ups after completion.',
         state.requester,
       );
       return true;
@@ -368,6 +369,13 @@ export class BrowseApprovalService {
         this.deps.getSession(state.session.id)?.status !== 'active'
       ) {
         await this.finish(state, 'ended');
+        continue;
+      }
+      // Only the broker sees browser activity. Checking never renews access.
+      if (state.status === 'approved' && state.approval && this.deps.now() >= state.approval.checkAt) {
+        state.approval.checkAt = this.deps.now() + 30000;
+        const active = await this.deps.broker.active(state.session.id, state.approval.token);
+        if (!active && state.status === 'approved') await this.finish(state, 'expired');
       }
     }
   }

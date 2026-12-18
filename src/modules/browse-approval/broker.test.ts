@@ -20,7 +20,9 @@ it('uses only the host Unix control socket and handles grant/revoke/reset with r
       response.end(
         request.url === '/sessions'
           ? JSON.stringify({ token: 'opaque', ...JSON.parse(body), expiresAt: '2026-11-21T18:00:00Z' })
-          : '{}',
+          : request.url === '/sessions/check'
+            ? JSON.stringify({ active: JSON.parse(body).token === 'opaque' })
+            : '{}',
       );
     });
   });
@@ -31,10 +33,12 @@ it('uses only the host Unix control socket and handles grant/revoke/reset with r
       token: 'opaque',
       sessionId: 's-a',
     });
+    expect(await client.active('s-a', 'opaque')).toBe(true);
     await client.revoke('s-a');
     await client.reset();
     expect(calls.map((x) => [x.method, x.path])).toEqual([
       ['POST', '/sessions'],
+      ['POST', '/sessions/check'],
       ['DELETE', '/sessions/s-a'],
       ['POST', '/reset'],
     ]);

@@ -26,6 +26,7 @@ const request = {
 function fixture() {
   const records: BrowseRecord[] = [];
   const broker = {
+    active: vi.fn(async () => true),
     reset: vi.fn(async () => {}),
     revoke: vi.fn(async () => {}),
     grant: vi.fn(async () => ({
@@ -33,8 +34,7 @@ function fixture() {
       sessionId: session.id,
       requestId: request.requestId,
       browser: request.browser,
-      expiresAt: new Date(Date.now() + 600000).toISOString(),
-      maximumExpiresAt: new Date(Date.now() + 3600000).toISOString(),
+      expiresAt: new Date(Date.now() + 3600000).toISOString(),
     })),
   };
   const deps: BrowseDependencies = {
@@ -163,9 +163,14 @@ describe('Browse host approval', () => {
     const f = fixture();
     await f.service.request(session, request, f.requester);
     await f.service.respond(f.response());
-    await vi.advanceTimersByTimeAsync(600001);
+    await f.service.endPending(session, request.hostInputId);
+    await vi.advanceTimersByTimeAsync(3600001);
+    await f.service.sweepInactiveSessions();
+    expect(f.broker.active).toHaveBeenCalledWith(session.id, 'secret-permit');
     expect(f.records.at(-1)).toMatchObject({ status: 'approved' });
-    await vi.advanceTimersByTimeAsync(3000000);
+    f.broker.active.mockResolvedValue(false);
+    await vi.advanceTimersByTimeAsync(30000);
+    await f.service.sweepInactiveSessions();
     expect(f.records.at(-1)).toMatchObject({ status: 'expired' });
     await f.service.shutdown();
   });
